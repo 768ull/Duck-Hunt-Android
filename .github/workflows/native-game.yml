@@ -57,6 +57,17 @@ jobs:
           path: Duck-Hunt-Touch-debug-preview.apk
           if-no-files-found: error
           retention-days: 30
+      - name: Publish installable debug preview
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: duck-hunt-touch-preview-${{ github.run_number }}
+          name: Duck Hunt Touch - Preview ${{ github.run_number }}
+          target_commitish: main
+          prerelease: true
+          generate_release_notes: true
+          files: Duck-Hunt-Touch-debug-preview.apk
+          fail_on_unmatched_files: true
       - name: Decode separate release signing bundle
         if: ${{ env.DUCK_HUNT_TOUCH_SIGNING_BUNDLE != '' }}
         shell: bash
