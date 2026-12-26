@@ -45,5 +45,5 @@ android {
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.github.Swordfish90:LibretroDroid:0.14.0")
+    implementation("com.github.swordfish90:libretrodroid:0.14.0")
 }
