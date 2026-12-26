@@ -1,0 +1,97 @@
+name: Duck Hunt Touch - Native Android Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "nativeGame/**"
+      - "settings.gradle.kts"
+      - ".github/workflows/native-game.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build emulator-free Duck Hunt Touch
+    runs-on: ubuntu-latest
+    env:
+      DUCK_HUNT_TOUCH_SIGNING_BUNDLE: \${{ secrets.DUCK_HUNT_TOUCH_SIGNING_BUNDLE }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+      - name: Build independent debug APK
+        run: gradle --no-daemon :nativeGame:assembleDebug
+      - name: Verify native APK has no emulator or ROM
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
+          test -s "$APK"
+          if unzip -l "$APK" | grep -E "Duck Hunt \\(World\\)\\.nes|libfceumm|libretrodroid"; then
+            echo "Unexpected emulator or ROM content found in the touch edition."
+            exit 1
+          fi
+          unzip -l "$APK" | grep -F "classes.dex"
+      - name: Prepare debug preview
+        run: cp nativeGame/build/outputs/apk/debug/nativeGame-debug.apk Duck-Hunt-Touch-debug-preview.apk
+      - name: Upload debug preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: Duck-Hunt-Touch-debug-preview
+          path: Duck-Hunt-Touch-debug-preview.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Decode separate release signing bundle
+        if: \${{ env.DUCK_HUNT_TOUCH_SIGNING_BUNDLE != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/duck-hunt-touch-signing"
+          echo "$DUCK_HUNT_TOUCH_SIGNING_BUNDLE" | base64 --decode > "$RUNNER_TEMP/duck-hunt-touch-signing/bundle.zip"
+          unzip -q "$RUNNER_TEMP/duck-hunt-touch-signing/bundle.zip" -d "$RUNNER_TEMP/duck-hunt-touch-signing"
+          test -s "$RUNNER_TEMP/duck-hunt-touch-signing/duck_hunt_touch_release.jks"
+          test -s "$RUNNER_TEMP/duck-hunt-touch-signing/signing.properties"
+          echo "DUCK_HUNT_TOUCH_SIGNING_PROPERTIES=$RUNNER_TEMP/duck-hunt-touch-signing/signing.properties" >> "$GITHUB_ENV"
+      - name: Build separately signed release APK
+        if: \${{ env.DUCK_HUNT_TOUCH_SIGNING_BUNDLE != '' }}
+        run: gradle --no-daemon :nativeGame:assembleRelease
+      - name: Verify signed release APK
+        if: \${{ env.DUCK_HUNT_TOUCH_SIGNING_BUNDLE != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=nativeGame/build/outputs/apk/release/nativeGame-release.apk
+          test -s "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          if unzip -l "$APK" | grep -E "Duck Hunt \\(World\\)\\.nes|libfceumm|libretrodroid"; then
+            echo "Unexpected emulator or ROM content found in the touch edition."
+            exit 1
+          fi
+          cp "$APK" Duck-Hunt-Touch-signed.apk
+      - name: Publish separately signed APK
+        if: \${{ env.DUCK_HUNT_TOUCH_SIGNING_BUNDLE != '' && github.ref == 'refs/heads/main' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: duck-hunt-touch-build-\${{ github.run_number }}
+          name: Duck Hunt Touch - Native Android \${{ github.run_number }}
+          target_commitish: main
+          prerelease: true
+          generate_release_notes: true
+          files: Duck-Hunt-Touch-signed.apk
+          fail_on_unmatched_files: true

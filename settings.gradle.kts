@@ -16,4 +16,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "DuckHuntAndroid"
-include(":app")
+include(":app", ":nativeGame")
