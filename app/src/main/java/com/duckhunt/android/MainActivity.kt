@@ -4,6 +4,8 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -177,11 +179,11 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
         TouchOnlyInputRouter(
             retroView = retroView,
-            isGamePaused = { gamePaused }
-        ) {
-            // The pause control only appears after the opening screen is left.
-            pauseButton.visibility = View.VISIBLE
-        }.attach()
+            isGamePaused = { gamePaused },
+            onGameStarted = {
+                pauseButton.visibility = View.VISIBLE
+            }
+        ).attach()
         observeEmulator()
     }
 
@@ -341,39 +343,94 @@ class MainActivity : AppCompatActivity() {
 private class TouchOnlyInputRouter(
     private val retroView: GLRetroView,
     private val isGamePaused: () -> Boolean,
-    private val onOpeningScreenDismissed: () -> Unit
+    private val onGameStarted: () -> Unit
 ) {
     private var initialStartSent = false
+    private var fingerDown = false
+    private var validMenuSelections = 0
+    private var pauseButtonShown = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val revealPauseButton = Runnable {
+        if (!pauseButtonShown && !isGamePaused() &&
+            validMenuSelections >= MIN_MENU_SELECTIONS
+        ) {
+            pauseButtonShown = true
+            onGameStarted()
+        }
+    }
 
     fun attach() {
         retroView.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (!initialStartSent) {
-                        // The first screen touch leaves the original title screen.
-                        // START is never sent again during aiming/shooting.
-                        initialStartSent = true
-                        retroView.sendKeyEvent(
-                            KeyEvent.ACTION_DOWN,
-                            KeyEvent.KEYCODE_BUTTON_START,
-                            GAMEPAD_PORT
-                        )
-                        retroView.sendKeyEvent(
-                            KeyEvent.ACTION_UP,
-                            KeyEvent.KEYCODE_BUTTON_START,
-                            GAMEPAD_PORT
-                        )
-                        onOpeningScreenDismissed()
-                    } else if (!isGamePaused()) {
-                        sendZapperPointer(view.width, view.height, event.x, event.y)
+                        // Ignore taps in the black side/top bars. The opening
+                        // START action is accepted only inside the actual 4:3 image.
+                        if (mapToGameViewport(
+                                view.width,
+                                view.height,
+                                event.x,
+                                event.y
+                            ) != null
+                        ) {
+                            initialStartSent = true
+                            retroView.sendKeyEvent(
+                                KeyEvent.ACTION_DOWN,
+                                KeyEvent.KEYCODE_BUTTON_START,
+                                GAMEPAD_PORT
+                            )
+                            retroView.sendKeyEvent(
+                                KeyEvent.ACTION_UP,
+                                KeyEvent.KEYCODE_BUTTON_START,
+                                GAMEPAD_PORT
+                            )
+                        }
+                    } else {
+                        fingerDown = true
+                        if (!isGamePaused()) {
+                            val position = mapToGameViewport(
+                                view.width,
+                                view.height,
+                                event.x,
+                                event.y
+                            )
+                            if (position != null) {
+                                sendZapperPosition(position)
+                                registerMenuSelection()
+                            } else {
+                                releaseZapperPointer()
+                            }
+                        } else {
+                            releaseZapperPointer()
+                        }
                     }
                 }
+
                 MotionEvent.ACTION_MOVE -> {
-                    if (initialStartSent && !isGamePaused()) {
-                        sendZapperPointer(view.width, view.height, event.x, event.y)
+                    if (fingerDown && initialStartSent) {
+                        if (!isGamePaused()) {
+                            val position = mapToGameViewport(
+                                view.width,
+                                view.height,
+                                event.x,
+                                event.y
+                            )
+                            if (position != null) {
+                                sendZapperPosition(position)
+                            } else {
+                                // Crossing into a black bar releases the
+                                // trigger immediately; it never clamps to an edge.
+                                releaseZapperPointer()
+                            }
+                        } else {
+                            releaseZapperPointer()
+                        }
                     }
                 }
+
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    fingerDown = false
                     releaseZapperPointer()
                 }
             }
@@ -381,14 +438,27 @@ private class TouchOnlyInputRouter(
         }
     }
 
-    private fun sendZapperPointer(
-        viewWidth: Int,
-        viewHeight: Int,
-        x: Float,
-        y: Float
-    ) {
-        if (viewWidth <= 0 || viewHeight <= 0) return
-        val position = mapToGameViewport(viewWidth, viewHeight, x, y)
+    /**
+     * Duck Hunt has a mode-selection screen followed by a game/duck selection
+     * screen. The first title-screen touch only advances the title. Keep the
+     * pause control hidden while those selections are being made, then reveal
+     * it after the game transition has had time to finish. A longer fallback
+     * also supports modes that use only one selection.
+     */
+    private fun registerMenuSelection() {
+        if (pauseButtonShown) return
+
+        validMenuSelections += 1
+        mainHandler.removeCallbacks(revealPauseButton)
+
+        val delay = when {
+            validMenuSelections >= MIN_MENU_SELECTIONS -> GAME_START_DELAY_MS
+            else -> SINGLE_SELECTION_FALLBACK_MS
+        }
+        mainHandler.postDelayed(revealPauseButton, delay)
+    }
+
+    private fun sendZapperPosition(position: Pair<Float, Float>) {
         retroView.sendMotionEvent(
             GLRetroView.MOTION_SOURCE_POINTER,
             position.first,
@@ -408,15 +478,20 @@ private class TouchOnlyInputRouter(
     }
 
     /**
-     * FCEUmm aspect is explicitly set to 4:3 above. Map the finger to that
-     * centered viewport and clamp letterbox taps to the nearest screen edge.
+     * FCEUmm aspect is explicitly set to 4:3. Return null for any touch in
+     * the black letterbox/pillarbox bars instead of clamping it to the game.
      */
     private fun mapToGameViewport(
         viewWidthPx: Int,
         viewHeightPx: Int,
         x: Float,
         y: Float
-    ): Pair<Float, Float> {
+    ): Pair<Float, Float>? {
+        if (viewWidthPx <= 0 || viewHeightPx <= 0) return null
+        if (x < 0f || x > viewWidthPx.toFloat() ||
+            y < 0f || y > viewHeightPx.toFloat()
+        ) return null
+
         val viewWidth = viewWidthPx.toFloat()
         val viewHeight = viewHeightPx.toFloat()
         val viewAspect = viewWidth / viewHeight
@@ -424,15 +499,27 @@ private class TouchOnlyInputRouter(
         return if (viewAspect > GAME_ASPECT_RATIO) {
             val gameWidth = viewHeight * GAME_ASPECT_RATIO
             val left = (viewWidth - gameWidth) / 2f
-            val normalizedX = ((x - left) / gameWidth).coerceIn(0f, 1f)
-            val normalizedY = (y / viewHeight).coerceIn(0f, 1f)
-            normalizedX to normalizedY
+            val right = left + gameWidth
+
+            if (x < left || x > right) {
+                null
+            } else {
+                val normalizedX = (x - left) / gameWidth
+                val normalizedY = y / viewHeight
+                normalizedX.coerceIn(0f, 1f) to normalizedY.coerceIn(0f, 1f)
+            }
         } else {
             val gameHeight = viewWidth / GAME_ASPECT_RATIO
             val top = (viewHeight - gameHeight) / 2f
-            val normalizedX = (x / viewWidth).coerceIn(0f, 1f)
-            val normalizedY = ((y - top) / gameHeight).coerceIn(0f, 1f)
-            normalizedX to normalizedY
+            val bottom = top + gameHeight
+
+            if (y < top || y > bottom) {
+                null
+            } else {
+                val normalizedX = x / viewWidth
+                val normalizedY = (y - top) / gameHeight
+                normalizedX.coerceIn(0f, 1f) to normalizedY.coerceIn(0f, 1f)
+            }
         }
     }
 
@@ -440,5 +527,8 @@ private class TouchOnlyInputRouter(
         private const val GAMEPAD_PORT = 0
         private const val ZAPPER_PORT = 1
         private const val GAME_ASPECT_RATIO = 4f / 3f
+        private const val MIN_MENU_SELECTIONS = 2
+        private const val GAME_START_DELAY_MS = 2_800L
+        private const val SINGLE_SELECTION_FALLBACK_MS = 8_000L
     }
 }
