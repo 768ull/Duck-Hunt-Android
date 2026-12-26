@@ -573,7 +573,9 @@ private class TouchOnlyInputRouter(
     // Zapper press so moving the analog stick never fires automatically.
     private var controllerAimX = 0.5f
     private var controllerAimY = 0.5f
-    private var controllerShotPressed = false
+    private var controllerButtonShotPressed = false
+    private var controllerAxisShotPressed = false
+    private var zapperPointerPressed = false
     private var lastMenuAxisDirection = 0
     private var lastAimHatXDirection = 0
     private var lastAimHatYDirection = 0
@@ -826,7 +828,7 @@ private class TouchOnlyInputRouter(
                     KeyEvent.KEYCODE_BUTTON_START -> {
                         if (firstPress) {
                             onPauseRequested()
-                            if (isGamePaused()) releaseControllerShot()
+                            if (isGamePaused()) releaseAllControllerShots()
                         }
                         true
                     }
@@ -856,9 +858,9 @@ private class TouchOnlyInputRouter(
                     KeyEvent.KEYCODE_BUTTON_L2,
                     KeyEvent.KEYCODE_DPAD_CENTER -> {
                         if (pressed) {
-                            if (firstPress) fireAtControllerAim()
+                            if (firstPress) pressControllerButtonShot()
                         } else {
-                            releaseControllerShot()
+                            releaseControllerButtonShot()
                         }
                         true
                     }
@@ -895,7 +897,7 @@ private class TouchOnlyInputRouter(
 
         if (inputMode != InputMode.GAMEPLAY) return false
         if (isGamePaused()) {
-            releaseControllerShot()
+            releaseAllControllerShots()
             return true
         }
 
@@ -956,19 +958,18 @@ private class TouchOnlyInputRouter(
         )
         val triggerDown = maxOf(rightTrigger, leftTrigger) >= TRIGGER_PRESS_THRESHOLD
 
-        if (triggerDown && !controllerShotPressed) {
-            fireAtControllerAim()
-        } else if (!triggerDown && controllerShotPressed &&
-            maxOf(rightTrigger, leftTrigger) <= TRIGGER_RELEASE_THRESHOLD
-        ) {
-            releaseControllerShot()
+        if (triggerDown) {
+            controllerAxisShotPressed = true
+        } else if (maxOf(rightTrigger, leftTrigger) <= TRIGGER_RELEASE_THRESHOLD) {
+            controllerAxisShotPressed = false
         }
+        refreshControllerShot()
 
         return true
     }
 
     fun onPauseChanged(paused: Boolean) {
-        if (paused) releaseControllerShot()
+        if (paused) releaseAllControllerShots()
     }
 
     private fun nudgeControllerAim(deltaX: Float, deltaY: Float) {
@@ -977,16 +978,41 @@ private class TouchOnlyInputRouter(
         onControllerAimChanged(controllerAimX, controllerAimY)
     }
 
-    private fun fireAtControllerAim() {
-        if (inputMode != InputMode.GAMEPLAY || isGamePaused() || controllerShotPressed) return
-        controllerShotPressed = true
-        sendZapperPosition(controllerAimX to controllerAimY)
+    private fun pressControllerButtonShot() {
+        if (inputMode != InputMode.GAMEPLAY || isGamePaused()) return
+        controllerButtonShotPressed = true
+        refreshControllerShot()
     }
 
-    private fun releaseControllerShot() {
-        if (!controllerShotPressed) return
-        controllerShotPressed = false
-        releaseZapperPointer()
+    private fun releaseControllerButtonShot() {
+        controllerButtonShotPressed = false
+        refreshControllerShot()
+    }
+
+    private fun releaseAllControllerShots() {
+        controllerButtonShotPressed = false
+        controllerAxisShotPressed = false
+        refreshControllerShot()
+    }
+
+    /**
+     * Keep button shots and analog-trigger shots independent. An idle trigger
+     * axis update must not cancel a held A/B/shoulder button shot.
+     */
+    private fun refreshControllerShot() {
+        if (inputMode != InputMode.GAMEPLAY || isGamePaused()) {
+            controllerButtonShotPressed = false
+            controllerAxisShotPressed = false
+        }
+
+        val shouldPress = controllerButtonShotPressed || controllerAxisShotPressed
+        if (shouldPress && !zapperPointerPressed) {
+            zapperPointerPressed = true
+            sendZapperPosition(controllerAimX to controllerAimY)
+        } else if (!shouldPress && zapperPointerPressed) {
+            zapperPointerPressed = false
+            releaseZapperPointer()
+        }
     }
 
     private fun sendZapperPosition(position: Pair<Float, Float>) {
@@ -1000,6 +1026,7 @@ private class TouchOnlyInputRouter(
 
     private fun releaseZapperPointer() {
         // Negative coordinates release RETRO_DEVICE_ID_POINTER_PRESSED.
+        zapperPointerPressed = false
         retroView.sendMotionEvent(
             GLRetroView.MOTION_SOURCE_POINTER,
             -1f,
