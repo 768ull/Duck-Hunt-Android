@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var pauseButton: TextView
     private lateinit var pauseOverlay: TextView
+    private lateinit var menuControls: LinearLayout
     private var gamePaused = false
     private var controllersConfigured = false
 
@@ -180,7 +181,8 @@ class MainActivity : AppCompatActivity() {
 
         // Compact NES-style menu controls in the left black pillarbox.
         // The D-pad only changes the arrow; START is a separate confirmation.
-        val menuControls = LinearLayout(this).apply {
+        menuControls = LinearLayout(this).apply {
+            visibility = View.GONE
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(5), dp(5), dp(5), dp(5))
@@ -399,10 +401,20 @@ class MainActivity : AppCompatActivity() {
     private fun configureDuckHuntInputsOnce() {
         if (controllersConfigured) return
         controllersConfigured = true
+
+        // Keep the menu arrows hidden until the gamepad port is configured
+        // on the emulator thread. This prevents the first tap from being lost
+        // while the first rendered frame is still initializing input devices.
         retroView.queueEvent {
             retroView.setControllerType(0, RETRO_DEVICE_GAMEPAD)
             retroView.setControllerType(1, RETRO_DEVICE_ZAPPER)
             Log.i(TAG, "Duck Hunt input configured: gamepad on port 1, Zapper on port 2")
+
+            runOnUiThread {
+                if (::menuControls.isInitialized && !gamePaused) {
+                    menuControls.visibility = View.VISIBLE
+                }
+            }
         }
     }
 
@@ -597,7 +609,7 @@ private class TouchOnlyInputRouter(
             GAMEPAD_PORT
         )
 
-        // Hold SELECT across multiple emulator frames for reliable sampling.
+        // Keep SELECT active for several frames so one tap reliably registers once.
         mainHandler.postDelayed({
             retroView.sendKeyEvent(
                 KeyEvent.ACTION_UP,
@@ -722,7 +734,7 @@ private class TouchOnlyInputRouter(
         private const val ZAPPER_PORT = 1
         private const val GAME_ASPECT_RATIO = 4f / 3f
         private const val MENU_OPTION_COUNT = 3
-        private const val SELECT_HOLD_MS = 90L
+        private const val SELECT_HOLD_MS = 160L
         private const val SELECT_REPEAT_GAP_MS = 100L
         private const val START_HOLD_MS = 100L
     }
