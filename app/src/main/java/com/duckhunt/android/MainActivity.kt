@@ -25,7 +25,7 @@ import java.io.IOException
  * emulator. All gameplay input is touchscreen-only; no virtual gamepad is drawn.
  */
 class MainActivity : AppCompatActivity() {
-    private lateinit var retroView: TouchOnlyRetroView
+    private lateinit var retroView: GLRetroView
     private lateinit var statusText: TextView
     private var controllersConfigured = false
 
@@ -76,12 +76,13 @@ class MainActivity : AppCompatActivity() {
             preferLowLatencyAudio = true
         }
 
-        retroView = TouchOnlyRetroView(this, emulatorData).apply {
+        retroView = GLRetroView(this, emulatorData).apply {
             keepScreenOn = true
             isFocusable = true
             isFocusableInTouchMode = true
         }
         lifecycle.addObserver(retroView)
+        TouchOnlyInputRouter(retroView).attach()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -244,42 +245,50 @@ class MainActivity : AppCompatActivity() {
 
 /**
  * Routes a finger directly to the Zapper on NES port 2.
- * Any tap also presses START, so the title/menu can be entered without
- * showing an on-screen controller. During gameplay START is ignored by Duck Hunt;
- * the same tap remains the Zapper shot at the finger's location.
+ *
+ * This listener deliberately consumes touches instead of using GLRetroView's
+ * default handler, because that handler sends pointer input to port 1 (index 0).
  */
-private class TouchOnlyRetroView(
-    context: android.content.Context,
-    data: GLRetroViewData
-) : GLRetroView(context, data) {
-
-    override fun onTouchEvent(event: MotionEvent?): Boolean {
-        if (event == null) return true
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                sendStartKey(KeyEvent.ACTION_DOWN)
-                sendZapperPointer(event.x, event.y)
+private class TouchOnlyInputRouter(
+    private val retroView: GLRetroView
+) {
+    fun attach() {
+        retroView.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Duck Hunt's title/menu is started with the NES START key.
+                    retroView.sendKeyEvent(
+                        KeyEvent.ACTION_DOWN,
+                        KeyEvent.KEYCODE_BUTTON_START,
+                        GAMEPAD_PORT
+                    )
+                    sendZapperPointer(view.width, view.height, event.x, event.y)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    sendZapperPointer(view.width, view.height, event.x, event.y)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    releaseZapperPointer()
+                    retroView.sendKeyEvent(
+                        KeyEvent.ACTION_UP,
+                        KeyEvent.KEYCODE_BUTTON_START,
+                        GAMEPAD_PORT
+                    )
+                }
             }
-            MotionEvent.ACTION_MOVE -> {
-                sendZapperPointer(event.x, event.y)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                releaseZapperPointer()
-                sendStartKey(KeyEvent.ACTION_UP)
-            }
+            true
         }
-        return true
     }
 
-    private fun sendStartKey(action: Int) {
-        sendKeyEvent(action, KeyEvent.KEYCODE_BUTTON_START, 0)
-    }
-
-    private fun sendZapperPointer(x: Float, y: Float) {
-        if (width <= 0 || height <= 0) return
-        val position = mapToGameViewport(x, y)
-        sendMotionEvent(
+    private fun sendZapperPointer(
+        viewWidth: Int,
+        viewHeight: Int,
+        x: Float,
+        y: Float
+    ) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        val position = mapToGameViewport(viewWidth, viewHeight, x, y)
+        retroView.sendMotionEvent(
             GLRetroView.MOTION_SOURCE_POINTER,
             position.first,
             position.second,
@@ -288,8 +297,8 @@ private class TouchOnlyRetroView(
     }
 
     private fun releaseZapperPointer() {
-        // A negative coordinate releases RETRO_DEVICE_ID_POINTER_PRESSED.
-        sendMotionEvent(
+        // Negative coordinates release RETRO_DEVICE_ID_POINTER_PRESSED.
+        retroView.sendMotionEvent(
             GLRetroView.MOTION_SOURCE_POINTER,
             -1f,
             -1f,
@@ -301,20 +310,24 @@ private class TouchOnlyRetroView(
      * FCEUmm aspect is explicitly set to 4:3 above. Map the finger to that
      * centered viewport and clamp letterbox taps to the nearest screen edge.
      */
-    private fun mapToGameViewport(x: Float, y: Float): Pair<Float, Float> {
-        val viewWidth = width.toFloat()
-        val viewHeight = height.toFloat()
-        val gameAspect = GAME_ASPECT_RATIO
+    private fun mapToGameViewport(
+        viewWidthPx: Int,
+        viewHeightPx: Int,
+        x: Float,
+        y: Float
+    ): Pair<Float, Float> {
+        val viewWidth = viewWidthPx.toFloat()
+        val viewHeight = viewHeightPx.toFloat()
         val viewAspect = viewWidth / viewHeight
 
-        return if (viewAspect > gameAspect) {
-            val gameWidth = viewHeight * gameAspect
+        return if (viewAspect > GAME_ASPECT_RATIO) {
+            val gameWidth = viewHeight * GAME_ASPECT_RATIO
             val left = (viewWidth - gameWidth) / 2f
             val normalizedX = ((x - left) / gameWidth).coerceIn(0f, 1f)
             val normalizedY = (y / viewHeight).coerceIn(0f, 1f)
             normalizedX to normalizedY
         } else {
-            val gameHeight = viewWidth / gameAspect
+            val gameHeight = viewWidth / GAME_ASPECT_RATIO
             val top = (viewHeight - gameHeight) / 2f
             val normalizedX = (x / viewWidth).coerceIn(0f, 1f)
             val normalizedY = ((y - top) / gameHeight).coerceIn(0f, 1f)
@@ -323,6 +336,7 @@ private class TouchOnlyRetroView(
     }
 
     companion object {
+        private const val GAMEPAD_PORT = 0
         private const val ZAPPER_PORT = 1
         private const val GAME_ASPECT_RATIO = 4f / 3f
     }
