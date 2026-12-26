@@ -1,6 +1,9 @@
 package com.duckhunt.android
 
+import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.graphics.Typeface
 import android.os.Bundle
@@ -8,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -97,6 +101,17 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(
             retroView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // The controller aiming reticle is drawn by the app. The core receives
+        // pointer coordinates only while a trigger button is held, not while aiming.
+        val controllerAimOverlay = ControllerAimOverlay(this)
+        root.addView(
+            controllerAimOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -294,6 +309,10 @@ class MainActivity : AppCompatActivity() {
         inputRouter = TouchOnlyInputRouter(
             retroView = retroView,
             isGamePaused = { gamePaused },
+            onPauseRequested = { toggleGamePause() },
+            onControllerAimChanged = { x, y ->
+                controllerAimOverlay.setAimPosition(x, y)
+            },
             onGameStarted = {
                 menuControls.visibility = View.GONE
                 // Reveal the FCEUmm crosshair only after entering gameplay.
@@ -318,6 +337,39 @@ class MainActivity : AppCompatActivity() {
         inputRouter.attach()
 
         observeEmulator()
+    }
+
+    /**
+     * Bluetooth HID pads and USB-OTG gamepads are delivered by Android as
+     * external GAMEPAD/DPAD/JOYSTICK events; no Bluetooth scan permission is
+     * needed because the operating system handles pairing and device routing.
+     */
+    private fun isExternalGameController(device: InputDevice?): Boolean {
+        if (device == null || device.isVirtual) return false
+        val sources = device.sources
+        return (sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (sources and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD ||
+            (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::inputRouter.isInitialized &&
+            isExternalGameController(event.device) &&
+            inputRouter.onControllerKeyEvent(event)
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (::inputRouter.isInitialized &&
+            isExternalGameController(event.device) &&
+            inputRouter.onControllerMotionEvent(event)
+        ) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
     }
 
     /**
@@ -434,6 +486,9 @@ class MainActivity : AppCompatActivity() {
     private fun setGamePaused(paused: Boolean) {
         if (gamePaused == paused) return
         gamePaused = paused
+        if (::inputRouter.isInitialized) {
+            inputRouter.onPauseChanged(paused)
+        }
 
         // Apply native emulator settings on the GL thread, in the same queue
         // used for rendering and controller input.
@@ -489,6 +544,8 @@ class MainActivity : AppCompatActivity() {
 private class TouchOnlyInputRouter(
     private val retroView: GLRetroView,
     private val isGamePaused: () -> Boolean,
+    private val onPauseRequested: () -> Unit,
+    private val onControllerAimChanged: (Float, Float) -> Unit,
     private val onGameStarted: () -> Unit
 ) {
     private enum class InputMode {
@@ -511,6 +568,15 @@ private class TouchOnlyInputRouter(
     private var fingerDown = false
     private var startPulseState = StartPulseState.IDLE
     private var renderedFramesForStart = 0
+
+    // Bluetooth/OTG controller state. Position is cached separately from the
+    // Zapper press so moving the analog stick never fires automatically.
+    private var controllerAimX = 0.5f
+    private var controllerAimY = 0.5f
+    private var controllerShotPressed = false
+    private var lastMenuAxisDirection = 0
+    private var lastAimHatXDirection = 0
+    private var lastAimHatYDirection = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val startTimeoutRunnable = Runnable {
@@ -724,6 +790,205 @@ private class TouchOnlyInputRouter(
         }
     }
 
+    /**
+     * Maps a physical controller to the same menu actions as the on-screen
+     * arrows and START button. In gameplay, A/B or shoulder/trigger buttons
+     * fire the Zapper, START toggles pause, and the D-pad nudges the aim point.
+     */
+    fun onControllerKeyEvent(event: KeyEvent): Boolean {
+        val pressed = event.action == KeyEvent.ACTION_DOWN
+        val firstPress = pressed && event.repeatCount == 0
+
+        return when (inputMode) {
+            InputMode.TITLE_MENU -> {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (firstPress) moveSelection(-1)
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (firstPress) moveSelection(+1)
+                        true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_A,
+                    KeyEvent.KEYCODE_BUTTON_START,
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER -> {
+                        if (firstPress) confirmSelection()
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            InputMode.GAMEPLAY -> {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_BUTTON_START -> {
+                        if (firstPress) {
+                            onPauseRequested()
+                            if (isGamePaused()) releaseControllerShot()
+                        }
+                        true
+                    }
+
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (firstPress && !isGamePaused()) nudgeControllerAim(0f, -AIM_DPAD_STEP)
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (firstPress && !isGamePaused()) nudgeControllerAim(0f, AIM_DPAD_STEP)
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (firstPress && !isGamePaused()) nudgeControllerAim(-AIM_DPAD_STEP, 0f)
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (firstPress && !isGamePaused()) nudgeControllerAim(AIM_DPAD_STEP, 0f)
+                        true
+                    }
+
+                    KeyEvent.KEYCODE_BUTTON_A,
+                    KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_R1,
+                    KeyEvent.KEYCODE_BUTTON_R2,
+                    KeyEvent.KEYCODE_BUTTON_L1,
+                    KeyEvent.KEYCODE_BUTTON_L2,
+                    KeyEvent.KEYCODE_DPAD_CENTER -> {
+                        if (pressed) {
+                            if (firstPress) fireAtControllerAim()
+                        } else {
+                            releaseControllerShot()
+                        }
+                        true
+                    }
+
+                    else -> false
+                }
+            }
+        }
+    }
+
+    /**
+     * Handles analog sticks, hat/D-pad axes, and analog triggers.
+     * The pointer is only pressed when a trigger crosses its press threshold.
+     */
+    fun onControllerMotionEvent(event: MotionEvent): Boolean {
+        if (event.action != MotionEvent.ACTION_MOVE) return false
+
+        if (inputMode == InputMode.TITLE_MENU) {
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            val stickY = event.getAxisValue(MotionEvent.AXIS_Y)
+            val menuY = if (kotlin.math.abs(hatY) > MENU_AXIS_THRESHOLD) hatY else stickY
+            val direction = when {
+                menuY >= MENU_AXIS_THRESHOLD -> 1
+                menuY <= -MENU_AXIS_THRESHOLD -> -1
+                else -> 0
+            }
+
+            if (direction != 0 && direction != lastMenuAxisDirection) {
+                moveSelection(direction)
+            }
+            lastMenuAxisDirection = direction
+            return true
+        }
+
+        if (inputMode != InputMode.GAMEPLAY) return false
+        if (isGamePaused()) {
+            releaseControllerShot()
+            return true
+        }
+
+        // Prefer the left stick; use the right stick on pads where it is the
+        // only active aiming stick. Each axis has its own dead zone.
+        val leftX = event.getAxisValue(MotionEvent.AXIS_X)
+        val leftY = event.getAxisValue(MotionEvent.AXIS_Y)
+        val rightX = event.getAxisValue(MotionEvent.AXIS_RX)
+        val rightY = event.getAxisValue(MotionEvent.AXIS_RY)
+
+        val chosenX = when {
+            kotlin.math.abs(leftX) >= AIM_DEAD_ZONE -> leftX
+            kotlin.math.abs(rightX) >= AIM_DEAD_ZONE -> rightX
+            else -> null
+        }
+        val chosenY = when {
+            kotlin.math.abs(leftY) >= AIM_DEAD_ZONE -> leftY
+            kotlin.math.abs(rightY) >= AIM_DEAD_ZONE -> rightY
+            else -> null
+        }
+
+        if (chosenX != null || chosenY != null) {
+            if (chosenX != null) controllerAimX = ((chosenX + 1f) / 2f).coerceIn(0f, 1f)
+            if (chosenY != null) controllerAimY = ((chosenY + 1f) / 2f).coerceIn(0f, 1f)
+            onControllerAimChanged(controllerAimX, controllerAimY)
+        }
+
+        // Hat axes act as a digital aiming control in gameplay.
+        val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        val hatXDirection = when {
+            hatX >= MENU_AXIS_THRESHOLD -> 1
+            hatX <= -MENU_AXIS_THRESHOLD -> -1
+            else -> 0
+        }
+        val hatYDirection = when {
+            hatY >= MENU_AXIS_THRESHOLD -> 1
+            hatY <= -MENU_AXIS_THRESHOLD -> -1
+            else -> 0
+        }
+
+        if (hatXDirection != 0 && hatXDirection != lastAimHatXDirection) {
+            nudgeControllerAim(hatXDirection * AIM_DPAD_STEP, 0f)
+        }
+        if (hatYDirection != 0 && hatYDirection != lastAimHatYDirection) {
+            nudgeControllerAim(0f, hatYDirection * AIM_DPAD_STEP)
+        }
+        lastAimHatXDirection = hatXDirection
+        lastAimHatYDirection = hatYDirection
+
+        val rightTrigger = maxOf(
+            event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+            event.getAxisValue(MotionEvent.AXIS_GAS)
+        )
+        val leftTrigger = maxOf(
+            event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+            event.getAxisValue(MotionEvent.AXIS_BRAKE)
+        )
+        val triggerDown = maxOf(rightTrigger, leftTrigger) >= TRIGGER_PRESS_THRESHOLD
+
+        if (triggerDown && !controllerShotPressed) {
+            fireAtControllerAim()
+        } else if (!triggerDown && controllerShotPressed &&
+            maxOf(rightTrigger, leftTrigger) <= TRIGGER_RELEASE_THRESHOLD
+        ) {
+            releaseControllerShot()
+        }
+
+        return true
+    }
+
+    fun onPauseChanged(paused: Boolean) {
+        if (paused) releaseControllerShot()
+    }
+
+    private fun nudgeControllerAim(deltaX: Float, deltaY: Float) {
+        controllerAimX = (controllerAimX + deltaX).coerceIn(0f, 1f)
+        controllerAimY = (controllerAimY + deltaY).coerceIn(0f, 1f)
+        onControllerAimChanged(controllerAimX, controllerAimY)
+    }
+
+    private fun fireAtControllerAim() {
+        if (inputMode != InputMode.GAMEPLAY || isGamePaused() || controllerShotPressed) return
+        controllerShotPressed = true
+        sendZapperPosition(controllerAimX to controllerAimY)
+    }
+
+    private fun releaseControllerShot() {
+        if (!controllerShotPressed) return
+        controllerShotPressed = false
+        releaseZapperPointer()
+    }
+
     private fun sendZapperPosition(position: Pair<Float, Float>) {
         retroView.sendMotionEvent(
             GLRetroView.MOTION_SOURCE_POINTER,
@@ -799,5 +1064,96 @@ private class TouchOnlyInputRouter(
         private const val REQUIRED_START_PRESS_FRAMES = 2
         private const val REQUIRED_START_RELEASE_FRAMES = 1
         private const val START_CONFIRM_TIMEOUT_MS = 2_500L
+        private const val AIM_DEAD_ZONE = 0.18f
+        private const val AIM_DPAD_STEP = 0.035f
+        private const val MENU_AXIS_THRESHOLD = 0.55f
+        private const val TRIGGER_PRESS_THRESHOLD = 0.55f
+        private const val TRIGGER_RELEASE_THRESHOLD = 0.30f
+    }
+}
+
+
+/**
+ * Draws the physical controller's aim point without pressing the Zapper.
+ * The reticle is constrained to the same centered 4:3 game viewport.
+ */
+private class ControllerAimOverlay(context: Context) : View(context) {
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 5f * resources.displayMetrics.density
+    }
+    private val reticlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * resources.displayMetrics.density
+    }
+    private val centerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFF3B30.toInt()
+        style = Paint.Style.FILL
+    }
+
+    private var aimX = 0.5f
+    private var aimY = 0.5f
+    private var hasAim = false
+
+    init {
+        isClickable = false
+        isFocusable = false
+        visibility = View.GONE
+    }
+
+    fun setAimPosition(x: Float, y: Float) {
+        aimX = x.coerceIn(0f, 1f)
+        aimY = y.coerceIn(0f, 1f)
+        hasAim = true
+        visibility = View.VISIBLE
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (!hasAim || width <= 0 || height <= 0) return
+
+        val viewWidth = width.toFloat()
+        val viewHeight = height.toFloat()
+        val gameAspect = 4f / 3f
+        val viewAspect = viewWidth / viewHeight
+
+        val gameLeft: Float
+        val gameTop: Float
+        val gameWidth: Float
+        val gameHeight: Float
+
+        if (viewAspect > gameAspect) {
+            gameHeight = viewHeight
+            gameWidth = gameHeight * gameAspect
+            gameLeft = (viewWidth - gameWidth) / 2f
+            gameTop = 0f
+        } else {
+            gameWidth = viewWidth
+            gameHeight = gameWidth / gameAspect
+            gameLeft = 0f
+            gameTop = (viewHeight - gameHeight) / 2f
+        }
+
+        val cx = gameLeft + aimX * gameWidth
+        val cy = gameTop + aimY * gameHeight
+        val radius = 18f * resources.displayMetrics.density
+        val gap = 6f * resources.displayMetrics.density
+        val reach = 30f * resources.displayMetrics.density
+
+        canvas.drawCircle(cx, cy, radius, shadowPaint)
+        canvas.drawLine(cx - reach, cy, cx - gap, cy, shadowPaint)
+        canvas.drawLine(cx + gap, cy, cx + reach, cy, shadowPaint)
+        canvas.drawLine(cx, cy - reach, cx, cy - gap, shadowPaint)
+        canvas.drawLine(cx, cy + gap, cx, cy + reach, shadowPaint)
+
+        canvas.drawCircle(cx, cy, radius, reticlePaint)
+        canvas.drawLine(cx - reach, cy, cx - gap, cy, reticlePaint)
+        canvas.drawLine(cx + gap, cy, cx + reach, cy, reticlePaint)
+        canvas.drawLine(cx, cy - reach, cx, cy - gap, reticlePaint)
+        canvas.drawLine(cx, cy + gap, cx, cy + reach, reticlePaint)
+        canvas.drawCircle(cx, cy, 3f * resources.displayMetrics.density, centerPaint)
     }
 }
