@@ -69,8 +69,8 @@ class MainActivity : AppCompatActivity() {
                 ),
                 Variable(
                     key = "fceumm_show_crosshair",
-                    value = "enabled",
-                    description = "Show the Zapper aiming reticle"
+                    value = "disabled",
+                    description = "Hide the Zapper aiming reticle until gameplay starts"
                 ),
                 Variable(
                     key = "fceumm_aspect",
@@ -181,6 +181,16 @@ class MainActivity : AppCompatActivity() {
             retroView = retroView,
             isGamePaused = { gamePaused },
             onGameStarted = {
+                // Keep the NES Zapper reticle hidden in the title menu.
+                retroView.queueEvent {
+                    retroView.updateVariables(
+                        Variable(
+                            key = "fceumm_show_crosshair",
+                            value = "enabled",
+                            description = "Show the Zapper aiming reticle during gameplay"
+                        )
+                    )
+                }
                 pauseButton.visibility = View.VISIBLE
             }
         ).attach()
@@ -369,25 +379,33 @@ private class TouchOnlyInputRouter(
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     fingerDown = true
-                    val position = mapToGameViewport(
-                        view.width,
-                        view.height,
-                        event.x,
-                        event.y
-                    )
 
                     when (inputMode) {
                         InputMode.TITLE_MENU -> {
-                            // The menu never receives Zapper input.
+                            // Menu gestures are accepted only in the right
+                            // black pillarbox beside the floating translator.
+                            // Touches on Game A/B/C text can never select or start.
                             releaseZapperPointer()
-                            if (position != null && isInsideMenuGestureArea(position.second)) {
-                                startMenuGesture(position.second)
+                            if (isInsideRightGestureStrip(
+                                    view.width,
+                                    view.height,
+                                    event.x,
+                                    event.y
+                                )
+                            ) {
+                                startMenuGesture(event.y / view.height.toFloat())
                             } else {
                                 menuGestureActive = false
                             }
                         }
 
                         InputMode.GAMEPLAY -> {
+                            val position = mapToGameViewport(
+                                view.width,
+                                view.height,
+                                event.x,
+                                event.y
+                            )
                             if (!isGamePaused() && position != null) {
                                 sendZapperPosition(position)
                             } else {
@@ -399,14 +417,8 @@ private class TouchOnlyInputRouter(
 
                 MotionEvent.ACTION_MOVE -> {
                     if (fingerDown && inputMode == InputMode.TITLE_MENU && menuGestureActive) {
-                        val position = mapToGameViewport(
-                            view.width,
-                            view.height,
-                            event.x,
-                            event.y
-                        )
-                        if (position != null) {
-                            updateMenuGesture(position.second)
+                        if (event.y >= 0f && event.y <= view.height.toFloat()) {
+                            updateMenuGesture(event.y / view.height.toFloat())
                         }
                     } else if (fingerDown && inputMode == InputMode.GAMEPLAY) {
                         if (!isGamePaused()) {
@@ -432,8 +444,9 @@ private class TouchOnlyInputRouter(
                 MotionEvent.ACTION_UP -> {
                     fingerDown = false
                     if (inputMode == InputMode.TITLE_MENU && menuGestureActive) {
-                        // Releasing the finger confirms the current arrow position.
-                        confirmRequested = true
+                        // Releasing after an actual vertical movement confirms.
+                        // A simple tap/accidental touch does not launch a mode.
+                        confirmRequested = selectionGestureMoved
                         menuGestureActive = false
                         maybeStartSelectedGame()
                     }
@@ -451,8 +464,32 @@ private class TouchOnlyInputRouter(
         }
     }
 
-    private fun isInsideMenuGestureArea(normalizedY: Float): Boolean {
-        return normalizedY in MENU_GESTURE_TOP..MENU_GESTURE_BOTTOM
+    /**
+     * The only menu control zone is the right black pillarbox (where the
+     * user's screen-translation bubble is shown), not the game image.
+     */
+    private fun isInsideRightGestureStrip(
+        viewWidthPx: Int,
+        viewHeightPx: Int,
+        x: Float,
+        y: Float
+    ): Boolean {
+        if (viewWidthPx <= 0 || viewHeightPx <= 0) return false
+        if (viewWidthPx.toFloat() / viewHeightPx.toFloat() <= GAME_ASPECT_RATIO) return false
+
+        val viewWidth = viewWidthPx.toFloat()
+        val viewHeight = viewHeightPx.toFloat()
+        val gameWidth = viewHeight * GAME_ASPECT_RATIO
+        val gameLeft = (viewWidth - gameWidth) / 2f
+        val gameRight = gameLeft + gameWidth
+
+        val sideMargin = viewWidth * SIDE_GESTURE_MARGIN_FRACTION
+        val top = viewHeight * MENU_GESTURE_TOP
+        val bottom = viewHeight * MENU_GESTURE_BOTTOM
+
+        return x >= gameRight + sideMargin &&
+            x <= viewWidth - sideMargin &&
+            y >= top && y <= bottom
     }
 
     private fun startMenuGesture(normalizedY: Float) {
@@ -466,9 +503,9 @@ private class TouchOnlyInputRouter(
     }
 
     /**
-     * Dragging down advances one menu option. Dragging up moves the arrow
-     * upward; Duck Hunt's original menu advances with SELECT in one direction,
-     * so an upward step is implemented as two SELECT pulses (a three-item wrap).
+     * Dragging down advances the original menu arrow.
+     * Dragging up moves it back; the ROM's SELECT command cycles forward,
+     * so moving up one option is two SELECT pulses in the three-item menu.
      */
     private fun updateMenuGesture(normalizedY: Float) {
         val delta = normalizedY - lastMenuTouchY
@@ -516,7 +553,7 @@ private class TouchOnlyInputRouter(
             GAMEPAD_PORT
         )
 
-        // Hold SELECT across several emulator frames so the ROM sees the input.
+        // Hold SELECT across emulator frames so the ROM samples the input.
         mainHandler.postDelayed({
             retroView.sendKeyEvent(
                 KeyEvent.ACTION_UP,
@@ -538,7 +575,8 @@ private class TouchOnlyInputRouter(
     }
 
     private fun maybeStartSelectedGame() {
-        if (!confirmRequested || selectPulseRunning || pendingSelectPulses > 0 ||
+        if (!confirmRequested || !selectionGestureMoved ||
+            selectPulseRunning || pendingSelectPulses > 0 ||
             gameStartRequested || inputMode != InputMode.TITLE_MENU
         ) {
             return
@@ -568,7 +606,7 @@ private class TouchOnlyInputRouter(
             inputMode = InputMode.GAMEPLAY
             fingerDown = false
             menuGestureActive = false
-            // The Zapper and pause button are enabled only after START confirms.
+            // Zapper aiming and pause are enabled only after START.
             onGameStarted()
         }, START_HOLD_MS)
     }
@@ -593,8 +631,8 @@ private class TouchOnlyInputRouter(
     }
 
     /**
-     * FCEUmm aspect is explicitly set to 4:3. Return null for any touch in
-     * the black letterbox/pillarbox bars instead of clamping it to the game.
+     * FCEUmm aspect is 4:3. Return null for all black side/top bars instead
+     * of clamping a touch to the edge of the game.
      */
     private fun mapToGameViewport(
         viewWidthPx: Int,
@@ -644,10 +682,14 @@ private class TouchOnlyInputRouter(
         private const val GAME_ASPECT_RATIO = 4f / 3f
         private const val MENU_OPTION_COUNT = 3
 
-        // Keep the swipe focused around the three original game choices.
-        private const val MENU_GESTURE_TOP = 0.38f
-        private const val MENU_GESTURE_BOTTOM = 0.68f
-        private const val MENU_STEP_DISTANCE = 0.055f
+        // Right-side black bar, clear of the game labels. The central
+        // vertical band is close to the screen-translation bubble in the photo.
+        private const val SIDE_GESTURE_MARGIN_FRACTION = 0.018f
+        private const val MENU_GESTURE_TOP = 0.24f
+        private const val MENU_GESTURE_BOTTOM = 0.82f
+
+        // One option is approximately one menu-row spacing on the original screen.
+        private const val MENU_STEP_DISTANCE = 0.073f
 
         private const val SELECT_HOLD_MS = 90L
         private const val SELECT_REPEAT_GAP_MS = 100L
