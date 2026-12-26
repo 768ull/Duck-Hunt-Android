@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -176,8 +177,143 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+
+        // Compact NES-style menu controls in the left black pillarbox.
+        // The D-pad only changes the arrow; START is a separate confirmation.
+        val menuControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            background = GradientDrawable().apply {
+                setColor(0xD9000000.toInt())
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), 0xAA8C541F.toInt())
+            }
+            elevation = dp(10).toFloat()
+        }
+
+        fun makeMenuControl(
+            label: String,
+            description: String,
+            accentColor: Int,
+            textSize: Float
+        ): TextView = TextView(this).apply {
+            text = label
+            textSize = textSize
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(accentColor)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            contentDescription = description
+            background = GradientDrawable().apply {
+                setColor(0xE61A120B.toInt())
+                cornerRadius = dp(9).toFloat()
+                setStroke(dp(2), accentColor)
+            }
+            setOnTouchListener { view, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    view.alpha = 0.62f
+                } else if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+                ) {
+                    view.alpha = 1f
+                }
+                false
+            }
+        }
+
+        val moveUpButton = makeMenuControl(
+            "▲",
+            "Mover seleção para cima",
+            0xFFFFB347.toInt(),
+            23f
+        )
+        val confirmButton = makeMenuControl(
+            "START",
+            "Iniciar opção selecionada",
+            0xFF00D8CB.toInt(),
+            12f
+        )
+        val moveDownButton = makeMenuControl(
+            "▼",
+            "Mover seleção para baixo",
+            0xFFFFB347.toInt(),
+            23f
+        )
+
+        menuControls.addView(
+            moveUpButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(42)
+            ).apply { bottomMargin = dp(6) }
+        )
+        menuControls.addView(
+            confirmButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply { bottomMargin = dp(6) }
+        )
+        menuControls.addView(
+            moveDownButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(42)
+            )
+        )
+
+        root.addView(
+            menuControls,
+            FrameLayout.LayoutParams(
+                dp(60),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START or Gravity.CENTER_VERTICAL
+            ).apply {
+                marginStart = dp(30)
+            }
+        )
+
+        // Fit the controls into the real left pillarbox on different screens.
+        menuControls.post {
+            val sideSpace = ((root.width - root.height * (4f / 3f)) / 2f)
+                .toInt()
+                .coerceAtLeast(dp(52))
+            val panelWidth = minOf(dp(60), sideSpace - dp(16))
+                .coerceAtLeast(dp(42))
+            val params = menuControls.layoutParams as FrameLayout.LayoutParams
+            params.width = panelWidth
+            params.marginStart = (sideSpace - panelWidth - dp(8)).coerceAtLeast(dp(8))
+            menuControls.layoutParams = params
+        }
+
+        val inputRouter = TouchOnlyInputRouter(
+            retroView = retroView,
+            isGamePaused = { gamePaused },
+            onGameStarted = {
+                menuControls.visibility = View.GONE
+                // Reveal the FCEUmm crosshair only after entering gameplay.
+                retroView.queueEvent {
+                    retroView.updateVariables(
+                        Variable(
+                            key = "fceumm_show_crosshair",
+                            value = "enabled",
+                            description = "Show the Zapper aiming reticle during gameplay"
+                        )
+                    )
+                }
+                pauseButton.visibility = View.VISIBLE
+            }
+        )
+
+        moveUpButton.setOnClickListener { inputRouter.moveSelection(-1) }
+        moveDownButton.setOnClickListener { inputRouter.moveSelection(+1) }
+        confirmButton.setOnClickListener { inputRouter.confirmSelection() }
+
         setContentView(root)
-        TouchOnlyInputRouter(
+        inputRouter.attach()
+
             retroView = retroView,
             isGamePaused = { gamePaused },
             onGameStarted = {
@@ -362,15 +498,11 @@ private class TouchOnlyInputRouter(
 
     private var inputMode = InputMode.TITLE_MENU
     private var selectedMenuOption = 0
-    private var fingerDown = false
-    private var menuGestureActive = false
-    private var confirmRequested = false
-    private var selectionGestureMoved = false
-    private var lastMenuTouchY = 0f
-    private var verticalGestureRemainder = 0f
     private var pendingSelectPulses = 0
     private var selectPulseRunning = false
+    private var startRequested = false
     private var gameStartRequested = false
+    private var fingerDown = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -379,48 +511,27 @@ private class TouchOnlyInputRouter(
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     fingerDown = true
-
-                    when (inputMode) {
-                        InputMode.TITLE_MENU -> {
-                            // Menu gestures are accepted only in the right
-                            // black pillarbox beside the floating translator.
-                            // Touches on Game A/B/C text can never select or start.
+                    if (inputMode == InputMode.TITLE_MENU) {
+                        // Menu selection is controlled only by the visible
+                        // ▲ / ▼ / START buttons, never by touching the game.
+                        releaseZapperPointer()
+                    } else {
+                        val position = mapToGameViewport(
+                            view.width,
+                            view.height,
+                            event.x,
+                            event.y
+                        )
+                        if (!isGamePaused() && position != null) {
+                            sendZapperPosition(position)
+                        } else {
                             releaseZapperPointer()
-                            if (isInsideRightGestureStrip(
-                                    view.width,
-                                    view.height,
-                                    event.x,
-                                    event.y
-                                )
-                            ) {
-                                startMenuGesture(event.y / view.height.toFloat())
-                            } else {
-                                menuGestureActive = false
-                            }
-                        }
-
-                        InputMode.GAMEPLAY -> {
-                            val position = mapToGameViewport(
-                                view.width,
-                                view.height,
-                                event.x,
-                                event.y
-                            )
-                            if (!isGamePaused() && position != null) {
-                                sendZapperPosition(position)
-                            } else {
-                                releaseZapperPointer()
-                            }
                         }
                     }
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (fingerDown && inputMode == InputMode.TITLE_MENU && menuGestureActive) {
-                        if (event.y >= 0f && event.y <= view.height.toFloat()) {
-                            updateMenuGesture(event.y / view.height.toFloat())
-                        }
-                    } else if (fingerDown && inputMode == InputMode.GAMEPLAY) {
+                    if (fingerDown && inputMode == InputMode.GAMEPLAY) {
                         if (!isGamePaused()) {
                             val position = mapToGameViewport(
                                 view.width,
@@ -432,7 +543,6 @@ private class TouchOnlyInputRouter(
                                 sendZapperPosition(position)
                             } else {
                                 // Leaving the 4:3 image releases the trigger.
-                                // Black bars can never be treated as a shot.
                                 releaseZapperPointer()
                             }
                         } else {
@@ -441,22 +551,8 @@ private class TouchOnlyInputRouter(
                     }
                 }
 
-                MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     fingerDown = false
-                    if (inputMode == InputMode.TITLE_MENU && menuGestureActive) {
-                        // Releasing after an actual vertical movement confirms.
-                        // A simple tap/accidental touch does not launch a mode.
-                        confirmRequested = selectionGestureMoved
-                        menuGestureActive = false
-                        maybeStartSelectedGame()
-                    }
-                    releaseZapperPointer()
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    fingerDown = false
-                    menuGestureActive = false
-                    confirmRequested = false
                     releaseZapperPointer()
                 }
             }
@@ -465,83 +561,47 @@ private class TouchOnlyInputRouter(
     }
 
     /**
-     * The only menu control zone is the right black pillarbox (where the
-     * user's screen-translation bubble is shown), not the game image.
+     * The on-screen arrows move the original menu cursor one item at a time.
+     * FCEUmm's NES menu exposes SELECT as a forward cycle: down needs one
+     * SELECT pulse; up wraps through the remaining two choices (two pulses).
      */
-    private fun isInsideRightGestureStrip(
-        viewWidthPx: Int,
-        viewHeightPx: Int,
-        x: Float,
-        y: Float
-    ): Boolean {
-        if (viewWidthPx <= 0 || viewHeightPx <= 0) return false
-        if (viewWidthPx.toFloat() / viewHeightPx.toFloat() <= GAME_ASPECT_RATIO) return false
-
-        val viewWidth = viewWidthPx.toFloat()
-        val viewHeight = viewHeightPx.toFloat()
-        val gameWidth = viewHeight * GAME_ASPECT_RATIO
-        val gameLeft = (viewWidth - gameWidth) / 2f
-        val gameRight = gameLeft + gameWidth
-
-        val sideMargin = viewWidth * SIDE_GESTURE_MARGIN_FRACTION
-        val top = viewHeight * MENU_GESTURE_TOP
-        val bottom = viewHeight * MENU_GESTURE_BOTTOM
-
-        return x >= gameRight + sideMargin &&
-            x <= viewWidth - sideMargin &&
-            y >= top && y <= bottom
-    }
-
-    private fun startMenuGesture(normalizedY: Float) {
-        if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
-
-        menuGestureActive = true
-        confirmRequested = false
-        selectionGestureMoved = false
-        verticalGestureRemainder = 0f
-        lastMenuTouchY = normalizedY
-    }
-
-    /**
-     * Dragging down advances the original menu arrow.
-     * Dragging up moves it back; the ROM's SELECT command cycles forward,
-     * so moving up one option is two SELECT pulses in the three-item menu.
-     */
-    private fun updateMenuGesture(normalizedY: Float) {
-        val delta = normalizedY - lastMenuTouchY
-        lastMenuTouchY = normalizedY
-        verticalGestureRemainder += delta
-
-        while (verticalGestureRemainder >= MENU_STEP_DISTANCE) {
-            moveMenuSelection(+1)
-            verticalGestureRemainder -= MENU_STEP_DISTANCE
+    fun moveSelection(direction: Int) {
+        if (inputMode != InputMode.TITLE_MENU ||
+            gameStartRequested || startRequested || direction == 0
+        ) {
+            return
         }
 
-        while (verticalGestureRemainder <= -MENU_STEP_DISTANCE) {
-            moveMenuSelection(-1)
-            verticalGestureRemainder += MENU_STEP_DISTANCE
-        }
-    }
+        val step = if (direction > 0) 1 else -1
+        selectedMenuOption =
+            (selectedMenuOption + step + MENU_OPTION_COUNT) % MENU_OPTION_COUNT
 
-    private fun moveMenuSelection(direction: Int) {
-        if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
-
-        val newOption = (selectedMenuOption + direction + MENU_OPTION_COUNT) %
-            MENU_OPTION_COUNT
-        if (newOption == selectedMenuOption) return
-
-        selectedMenuOption = newOption
-        selectionGestureMoved = true
-
-        val pulseCount = if (direction > 0) 1 else MENU_OPTION_COUNT - 1
-        pendingSelectPulses += pulseCount
+        pendingSelectPulses += if (step > 0) 1 else MENU_OPTION_COUNT - 1
         processNextSelectPulse()
     }
 
+    /**
+     * START is deliberately a separate button so changing the arrow never
+     * launches a stage by accident.
+     */
+    fun confirmSelection() {
+        if (inputMode != InputMode.TITLE_MENU || gameStartRequested || startRequested) {
+            return
+        }
+
+        startRequested = true
+        maybeStartSelectedGame()
+    }
+
     private fun processNextSelectPulse() {
-        if (selectPulseRunning || pendingSelectPulses <= 0 ||
-            inputMode != InputMode.TITLE_MENU || gameStartRequested
+        if (selectPulseRunning ||
+            inputMode != InputMode.TITLE_MENU ||
+            gameStartRequested
         ) {
+            return
+        }
+
+        if (pendingSelectPulses <= 0) {
             maybeStartSelectedGame()
             return
         }
@@ -553,7 +613,7 @@ private class TouchOnlyInputRouter(
             GAMEPAD_PORT
         )
 
-        // Hold SELECT across emulator frames so the ROM samples the input.
+        // Hold SELECT across multiple emulator frames for reliable sampling.
         mainHandler.postDelayed({
             retroView.sendKeyEvent(
                 KeyEvent.ACTION_UP,
@@ -575,8 +635,7 @@ private class TouchOnlyInputRouter(
     }
 
     private fun maybeStartSelectedGame() {
-        if (!confirmRequested || !selectionGestureMoved ||
-            selectPulseRunning || pendingSelectPulses > 0 ||
+        if (!startRequested || selectPulseRunning || pendingSelectPulses > 0 ||
             gameStartRequested || inputMode != InputMode.TITLE_MENU
         ) {
             return
@@ -589,7 +648,7 @@ private class TouchOnlyInputRouter(
         if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
 
         gameStartRequested = true
-        confirmRequested = false
+        startRequested = false
         releaseZapperPointer()
 
         retroView.sendKeyEvent(
@@ -605,8 +664,6 @@ private class TouchOnlyInputRouter(
             )
             inputMode = InputMode.GAMEPLAY
             fingerDown = false
-            menuGestureActive = false
-            // Zapper aiming and pause are enabled only after START.
             onGameStarted()
         }, START_HOLD_MS)
     }
@@ -681,16 +738,6 @@ private class TouchOnlyInputRouter(
         private const val ZAPPER_PORT = 1
         private const val GAME_ASPECT_RATIO = 4f / 3f
         private const val MENU_OPTION_COUNT = 3
-
-        // Right-side black bar, clear of the game labels. The central
-        // vertical band is close to the screen-translation bubble in the photo.
-        private const val SIDE_GESTURE_MARGIN_FRACTION = 0.018f
-        private const val MENU_GESTURE_TOP = 0.24f
-        private const val MENU_GESTURE_BOTTOM = 0.82f
-
-        // One option is approximately one menu-row spacing on the original screen.
-        private const val MENU_STEP_DISTANCE = 0.073f
-
         private const val SELECT_HOLD_MS = 90L
         private const val SELECT_REPEAT_GAP_MS = 100L
         private const val START_HOLD_MS = 100L
