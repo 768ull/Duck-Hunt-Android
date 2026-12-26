@@ -3,6 +3,7 @@ package com.duckhunt.android
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -12,9 +13,11 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.swordfish.libretrodroid.GLRetroView
 import com.swordfish.libretrodroid.GLRetroViewData
 import com.swordfish.libretrodroid.Variable
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
@@ -23,7 +26,7 @@ import java.io.File
  */
 class MainActivity : AppCompatActivity() {
     private lateinit var retroView: GLRetroView
-    private var pointerActive = false
+    private lateinit var statusText: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,9 +36,16 @@ class MainActivity : AppCompatActivity() {
         val saveDirectory = File(filesDir, "saves").apply { mkdirs() }
         val romBytes = assets.open("Duck Hunt (World).nes").use { it.readBytes() }
 
+        // Force the core to load from the installed native-library directory.
+        // extractNativeLibs=true in the manifest guarantees this file is present.
+        val nativeCore = File(applicationInfo.nativeLibraryDir, "libfceumm_libretro_android.so")
+        val corePath = if (nativeCore.isFile) nativeCore.absolutePath
+            else "libfceumm_libretro_android.so"
+
+        Log.i(TAG, "Native core: $corePath (exists=${nativeCore.isFile}), ROM bytes=${romBytes.size}")
+
         val emulatorData = GLRetroViewData(this).apply {
-            // The native FCEUmm core is compiled by GitHub Actions into jniLibs.
-            coreFilePath = "libfceumm_libretro_android.so"
+            coreFilePath = corePath
             gameFileBytes = romBytes
             systemDirectory = filesDir.absolutePath
             savesDirectory = saveDirectory.absolutePath
@@ -79,71 +89,81 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                bottomMargin = dp(22)
+                bottomMargin = dp(10)
             }
         )
+
+        statusText = TextView(this).apply {
+            text = "CARREGANDO DUCK HUNT ORIGINAL..."
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                setColor(0xE6202020.toInt())
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), 0x66FFFFFF)
+            }
+        }
+        root.addView(
+            statusText,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(12)
+            }
+        )
+
         setContentView(root)
+        observeEmulator()
 
-        // Intercept only touches on the game image. Finger position becomes
-        // the Zapper pointer; lifting the finger releases the trigger.
-        retroView.setOnTouchListener { _, event ->
-            handleZapperTouch(event)
-            true
-        }
+        // Do not intercept the game SurfaceView's touch handler.
+        // GLRetroView already maps touchscreen coordinates to the NES Zapper,
+        // taking the emulator's actual 4:3 viewport and letterboxing into account.
     }
 
-    private fun handleZapperTouch(event: MotionEvent) {
-        val isPressed = event.actionMasked == MotionEvent.ACTION_DOWN ||
-            event.actionMasked == MotionEvent.ACTION_MOVE ||
-            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN
-
-        val width = retroView.width.toFloat()
-        val height = retroView.height.toFloat()
-        if (width <= 0f || height <= 0f) return
-
-        // Duck Hunt is a 4:3 NES picture. The portrait screen keeps that
-        // original aspect ratio and letterboxes the picture vertically.
-        val gameWidth = minOf(width, height * (4f / 3f))
-        val gameHeight = gameWidth * (3f / 4f)
-        val gameLeft = (width - gameWidth) / 2f
-        val gameTop = (height - gameHeight) / 2f
-        val insidePicture = event.x >= gameLeft &&
-            event.x <= gameLeft + gameWidth &&
-            event.y >= gameTop &&
-            event.y <= gameTop + gameHeight
-
-        val active = isPressed && insidePicture
-        val pointerX = if (active) ((event.x - gameLeft) / gameWidth).coerceIn(0f, 1f) else -1f
-        val pointerY = if (active) ((event.y - gameTop) / gameHeight).coerceIn(0f, 1f) else -1f
-
-        // Duck Hunt can expose the Zapper on either libretro controller port,
-        // depending on the core's automatic port detection. Mirroring the same
-        // pointer to both ports keeps the original ROM's light-gun behavior.
-        retroView.sendMotionEvent(GLRetroView.MOTION_SOURCE_POINTER, pointerX, pointerY, 0)
-        retroView.sendMotionEvent(GLRetroView.MOTION_SOURCE_POINTER, pointerX, pointerY, 1)
-        pointerActive = active
-
-        if (event.actionMasked == MotionEvent.ACTION_UP ||
-            event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            releaseZapper()
+    private fun observeEmulator() {
+        lifecycleScope.launch {
+            retroView.getGLRetroErrors().collect { errorCode ->
+                Log.e(TAG, "LibretroDroid initialization/render error: $errorCode")
+                statusText.text = when (errorCode) {
+                    GLRetroView.ERROR_LOAD_LIBRARY ->
+                        "ERRO: não foi possível carregar o núcleo FCEUmm."
+                    GLRetroView.ERROR_LOAD_GAME ->
+                        "ERRO: não foi possível carregar a ROM Duck Hunt."
+                    GLRetroView.ERROR_GL_NOT_COMPATIBLE ->
+                        "ERRO: OpenGL ES 3 não está disponível neste aparelho."
+                    GLRetroView.ERROR_SERIALIZATION ->
+                        "ERRO: falha de estado do emulador."
+                    GLRetroView.ERROR_CHEAT ->
+                        "ERRO: falha no sistema de códigos."
+                    else ->
+                        "ERRO AO INICIAR O EMULADOR (código $errorCode)."
+                }
+                statusText.visibility = View.VISIBLE
+            }
         }
-    }
 
-    private fun releaseZapper() {
-        if (!::retroView.isInitialized) return
-        retroView.sendMotionEvent(GLRetroView.MOTION_SOURCE_POINTER, -1f, -1f, 0)
-        retroView.sendMotionEvent(GLRetroView.MOTION_SOURCE_POINTER, -1f, -1f, 1)
-        pointerActive = false
+        lifecycleScope.launch {
+            retroView.getGLRetroEvents().collect { event ->
+                if (event == GLRetroView.GLRetroEvents.FrameRendered) {
+                    statusText.visibility = View.GONE
+                }
+            }
+        }
     }
 
     private fun buildControllerBar(): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(7), dp(8), dp(7))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            alpha = 0.86f
             background = GradientDrawable().apply {
                 setColor(0xD91A1A1A.toInt())
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setStroke(dp(1), 0x66FFFFFF)
             }
         }
@@ -158,15 +178,15 @@ class MainActivity : AppCompatActivity() {
     private fun addControllerButton(parent: LinearLayout, label: String, keyCode: Int) {
         val button = TextView(this).apply {
             text = label
-            textSize = 11f
+            textSize = 10f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(11), dp(12), dp(11))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             isClickable = true
             isFocusable = true
             background = GradientDrawable().apply {
                 setColor(0xFF353535.toInt())
-                cornerRadius = dp(12).toFloat()
+                cornerRadius = dp(10).toFloat()
                 setStroke(dp(1), 0xFF777777.toInt())
             }
             contentDescription = label
@@ -190,7 +210,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         )
-        if (parent.childCount > 0) params.marginStart = dp(6)
+        if (parent.childCount > 0) params.marginStart = dp(5)
         parent.addView(button, params)
     }
 
@@ -213,8 +233,7 @@ class MainActivity : AppCompatActivity() {
         if (hasFocus) applyImmersiveMode()
     }
 
-    override fun onPause() {
-        if (::retroView.isInitialized && pointerActive) releaseZapper()
-        super.onPause()
+    companion object {
+        private const val TAG = "DuckHuntAndroid"
     }
 }
