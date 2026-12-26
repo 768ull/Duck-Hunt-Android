@@ -13,24 +13,50 @@ import java.io.InputStream;
 public final class DuckHuntActivity extends SDLActivity {
     private static final String TAG = "DuckHuntNative";
     private static final String ROM_ASSET = "Duck Hunt (World).nes";
+    private static final long ROM_SIZE = 24592L;
     private String romPath;
+    private String configPath;
+    private String modsPath;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         try {
+            prepareWritableRuntimePaths();
             romPath = installRomFromAssets();
         } catch (IOException e) {
-            Log.e(TAG, "Unable to prepare the original Duck Hunt cartridge", e);
-            Toast.makeText(this, "Não foi possível preparar a ROM original do Duck Hunt.", Toast.LENGTH_LONG).show();
+            Log.e(TAG, "Unable to prepare the original Duck Hunt runtime", e);
+            Toast.makeText(this, "Não foi possível preparar os arquivos internos do Duck Hunt.", Toast.LENGTH_LONG).show();
             finish();
             return;
         }
         super.onCreate(savedInstanceState);
     }
 
+    /**
+     * The desktop host normally stores config.ini and mods beside its executable.
+     * Android's /proc/self/exe resolves to the system app_process binary, which is
+     * read-only. Give NESRecomp app-private writable paths explicitly instead.
+     */
+    private void prepareWritableRuntimePaths() throws IOException {
+        File runtimeRoot = new File(getFilesDir(), "nesrecomp");
+        if (!runtimeRoot.isDirectory() && !runtimeRoot.mkdirs()) {
+            throw new IOException("Could not create the app-private NESRecomp data folder.");
+        }
+
+        File modsRoot = new File(runtimeRoot, "mods");
+        if (!modsRoot.isDirectory() && !modsRoot.mkdirs()) {
+            throw new IOException("Could not create the app-private mods folder.");
+        }
+
+        configPath = new File(runtimeRoot, "config.ini").getAbsolutePath();
+        modsPath = modsRoot.getAbsolutePath();
+        Log.i(TAG, "Using app-private writable runtime paths.");
+    }
+
     private String installRomFromAssets() throws IOException {
         File output = new File(getFilesDir(), ROM_ASSET);
-        if (output.isFile() && output.length() == 24592L) return output.getAbsolutePath();
+        if (output.isFile() && output.length() == ROM_SIZE) return output.getAbsolutePath();
+
         File temporary = new File(getFilesDir(), ROM_ASSET + ".tmp");
         try (InputStream input = getAssets().open(ROM_ASSET);
              FileOutputStream stream = new FileOutputStream(temporary)) {
@@ -39,7 +65,8 @@ public final class DuckHuntActivity extends SDLActivity {
             while ((count = input.read(buffer)) != -1) stream.write(buffer, 0, count);
             stream.getFD().sync();
         }
-        if (!temporary.isFile() || temporary.length() != 24592L) {
+
+        if (!temporary.isFile() || temporary.length() != ROM_SIZE) {
             temporary.delete();
             throw new IOException("The bundled Duck Hunt cartridge has an unexpected size.");
         }
@@ -56,6 +83,15 @@ public final class DuckHuntActivity extends SDLActivity {
 
     @Override
     protected String[] getArguments() {
-        return romPath == null ? new String[0] : new String[] { romPath };
+        if (romPath == null || configPath == null || modsPath == null) {
+            return new String[0];
+        }
+
+        // String[] preserves paths as individual arguments, including spaces.
+        return new String[] {
+            romPath,
+            "--config", configPath,
+            "--mods-root", modsPath
+        };
     }
 }
