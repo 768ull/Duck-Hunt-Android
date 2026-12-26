@@ -27,6 +27,8 @@ import java.io.IOException
 class MainActivity : AppCompatActivity() {
     private lateinit var retroView: GLRetroView
     private lateinit var statusText: TextView
+    private lateinit var pauseButton: TextView
+    private var gamePaused = false
     private var controllersConfigured = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,6 +118,30 @@ class MainActivity : AppCompatActivity() {
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
                 topMargin = dp(12)
+            }
+        )
+
+        // Dedicated pause control; it is separate from the Zapper touch area.
+        pauseButton = TextView(this).apply {
+            text = "Ⅱ"
+            textSize = 21f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Pausar jogo"
+            background = GradientDrawable().apply {
+                setColor(0xD9202020.toInt())
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), 0x99FFFFFF.toInt())
+            }
+            setOnClickListener { toggleGamePause() }
+        }
+        root.addView(
+            pauseButton,
+            FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(12)
+                marginEnd = dp(12)
             }
         )
 
@@ -212,6 +238,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Pauses only emulator execution/audio. The Zapper does not generate START,
+     * so firing at ducks can never toggle pause.
+     */
+    private fun toggleGamePause() {
+        gamePaused = !gamePaused
+        retroView.frameSpeed = if (gamePaused) 0 else 1
+        retroView.audioEnabled = !gamePaused
+        pauseButton.text = if (gamePaused) "▶" else "Ⅱ"
+        pauseButton.contentDescription =
+            if (gamePaused) "Continuar jogo" else "Pausar jogo"
+    }
+
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
@@ -252,28 +291,37 @@ class MainActivity : AppCompatActivity() {
 private class TouchOnlyInputRouter(
     private val retroView: GLRetroView
 ) {
+    private var initialStartSent = false
+
     fun attach() {
         retroView.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    // Duck Hunt's title/menu is started with the NES START key.
-                    retroView.sendKeyEvent(
-                        KeyEvent.ACTION_DOWN,
-                        KeyEvent.KEYCODE_BUTTON_START,
-                        GAMEPAD_PORT
-                    )
-                    sendZapperPointer(view.width, view.height, event.x, event.y)
+                    if (!initialStartSent) {
+                        // The first screen touch leaves the original title screen.
+                        // START is never sent again during aiming/shooting.
+                        initialStartSent = true
+                        retroView.sendKeyEvent(
+                            KeyEvent.ACTION_DOWN,
+                            KeyEvent.KEYCODE_BUTTON_START,
+                            GAMEPAD_PORT
+                        )
+                        retroView.sendKeyEvent(
+                            KeyEvent.ACTION_UP,
+                            KeyEvent.KEYCODE_BUTTON_START,
+                            GAMEPAD_PORT
+                        )
+                    } else {
+                        sendZapperPointer(view.width, view.height, event.x, event.y)
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    sendZapperPointer(view.width, view.height, event.x, event.y)
+                    if (initialStartSent) {
+                        sendZapperPointer(view.width, view.height, event.x, event.y)
+                    }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     releaseZapperPointer()
-                    retroView.sendKeyEvent(
-                        KeyEvent.ACTION_UP,
-                        KeyEvent.KEYCODE_BUTTON_START,
-                        GAMEPAD_PORT
-                    )
                 }
             }
             true
