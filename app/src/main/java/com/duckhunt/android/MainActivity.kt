@@ -19,6 +19,7 @@ import com.swordfish.libretrodroid.GLRetroViewData
 import com.swordfish.libretrodroid.Variable
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 
 /**
  * Runs the original Duck Hunt NES ROM inside the native LibretroDroid/FCEUmm
@@ -34,19 +35,25 @@ class MainActivity : AppCompatActivity() {
         applyImmersiveMode()
 
         val saveDirectory = File(filesDir, "saves").apply { mkdirs() }
-        val romBytes = assets.open("Duck Hunt (World).nes").use { it.readBytes() }
+        val romFile = installRomToInternalStorage()
 
-        // Force the core to load from the installed native-library directory.
-        // extractNativeLibs=true in the manifest guarantees this file is present.
+        // FCEUmm declares need_fullpath=true. LibretroDroid must therefore
+        // receive a real file path, not a ByteArray, when loading this ROM.
         val nativeCore = File(applicationInfo.nativeLibraryDir, "libfceumm_libretro_android.so")
         val corePath = if (nativeCore.isFile) nativeCore.absolutePath
             else "libfceumm_libretro_android.so"
 
-        Log.i(TAG, "Native core: $corePath (exists=${nativeCore.isFile}), ROM bytes=${romBytes.size}")
+        Log.i(
+            TAG,
+            "Native core: $corePath (exists=${nativeCore.isFile}), " +
+                "ROM path=${romFile.absolutePath}, exists=${romFile.isFile}, " +
+                "readable=${romFile.canRead()}, bytes=${romFile.length()}"
+        )
 
         val emulatorData = GLRetroViewData(this).apply {
             coreFilePath = corePath
-            gameFileBytes = romBytes
+            gameFilePath = romFile.absolutePath
+            gameFileBytes = null
             systemDirectory = filesDir.absolutePath
             savesDirectory = saveDirectory.absolutePath
             variables = arrayOf(
@@ -120,8 +127,48 @@ class MainActivity : AppCompatActivity() {
         observeEmulator()
 
         // Do not intercept the game SurfaceView's touch handler.
-        // GLRetroView already maps touchscreen coordinates to the NES Zapper,
-        // taking the emulator's actual 4:3 viewport and letterboxing into account.
+        // GLRetroView already maps touchscreen coordinates to the NES Zapper.
+    }
+
+    /**
+     * Copies the bundled ROM to an ordinary readable file. FCEUmm requests
+     * need_fullpath=true, so loading the bundled bytes directly is not valid.
+     */
+    private fun installRomToInternalStorage(): File {
+        val romDirectory = File(filesDir, "roms")
+        if (!romDirectory.exists() && !romDirectory.mkdirs()) {
+            throw IOException("Não foi possível criar a pasta interna da ROM.")
+        }
+
+        val romFile = File(romDirectory, ROM_FILE_NAME)
+        assets.open(ROM_ASSET_NAME).use { input ->
+            romFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+
+        if (!romFile.isFile || !romFile.canRead() || romFile.length() < 16L) {
+            throw IOException("O arquivo interno do Duck Hunt está incompleto ou ilegível.")
+        }
+
+        val header = romFile.inputStream().use { input ->
+            ByteArray(4).also { bytes ->
+                if (input.read(bytes) != bytes.size) {
+                    throw IOException("Não foi possível validar o cabeçalho da ROM.")
+                }
+            }
+        }
+        val validINesHeader = byteArrayOf(
+            'N'.code.toByte(),
+            'E'.code.toByte(),
+            'S'.code.toByte(),
+            0x1A
+        )
+        if (!header.contentEquals(validINesHeader)) {
+            throw IOException("O arquivo do Duck Hunt não possui um cabeçalho NES válido.")
+        }
+
+        return romFile
     }
 
     private fun observeEmulator() {
@@ -130,17 +177,17 @@ class MainActivity : AppCompatActivity() {
                 Log.e(TAG, "LibretroDroid initialization/render error: $errorCode")
                 statusText.text = when (errorCode) {
                     GLRetroView.ERROR_LOAD_LIBRARY ->
-                        "ERRO: não foi possível carregar o núcleo FCEUmm."
+                        "NÃO FOI POSSÍVEL INICIAR O NÚCLEO DO EMULADOR."
                     GLRetroView.ERROR_LOAD_GAME ->
-                        "ERRO: não foi possível carregar a ROM Duck Hunt."
+                        "O EMULADOR NÃO CONSEGUIU INICIAR O JOGO. (código $errorCode)"
                     GLRetroView.ERROR_GL_NOT_COMPATIBLE ->
-                        "ERRO: OpenGL ES 3 não está disponível neste aparelho."
+                        "O APARELHO NÃO DISPONIBILIZA O OPENGL NECESSÁRIO."
                     GLRetroView.ERROR_SERIALIZATION ->
-                        "ERRO: falha de estado do emulador."
+                        "FALHA AO RESTAURAR O ESTADO DO EMULADOR."
                     GLRetroView.ERROR_CHEAT ->
-                        "ERRO: falha no sistema de códigos."
+                        "FALHA NO SISTEMA DE CÓDIGOS."
                     else ->
-                        "ERRO AO INICIAR O EMULADOR (código $errorCode)."
+                        "NÃO FOI POSSÍVEL INICIAR O EMULADOR. (código $errorCode)"
                 }
                 statusText.visibility = View.VISIBLE
             }
@@ -235,5 +282,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "DuckHuntAndroid"
+        private const val ROM_ASSET_NAME = "Duck Hunt (World).nes"
+        private const val ROM_FILE_NAME = "Duck Hunt (World).nes"
     }
 }
