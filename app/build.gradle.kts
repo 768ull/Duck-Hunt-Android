@@ -11,8 +11,8 @@ android {
         applicationId = "com.duckhunt.android"
         minSdk = 23
         targetSdk = 35
-        versionCode = 8
-        versionName = "2.6.0"
+        versionCode = 9
+        versionName = "2.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
