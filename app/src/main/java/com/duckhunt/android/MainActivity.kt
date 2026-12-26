@@ -84,7 +84,6 @@ class MainActivity : AppCompatActivity() {
             isFocusableInTouchMode = true
         }
         lifecycle.addObserver(retroView)
-        TouchOnlyInputRouter(retroView).attach()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -123,6 +122,7 @@ class MainActivity : AppCompatActivity() {
 
         // Dedicated pause control; it is separate from the Zapper touch area.
         pauseButton = TextView(this).apply {
+            visibility = View.GONE
             text = "Ⅱ"
             textSize = 21f
             setTextColor(Color.WHITE)
@@ -146,6 +146,10 @@ class MainActivity : AppCompatActivity() {
         )
 
         setContentView(root)
+        TouchOnlyInputRouter(retroView) {
+            // The pause control only appears after the opening screen is left.
+            pauseButton.visibility = View.VISIBLE
+        }.attach()
         observeEmulator()
     }
 
@@ -239,13 +243,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Pauses only emulator execution/audio. The Zapper does not generate START,
-     * so firing at ducks can never toggle pause.
+     * Use the NES game's own START/pause routine. The original game draws the
+     * "PAUSE" text itself; do not freeze frames or mute audio from the frontend.
      */
     private fun toggleGamePause() {
+        retroView.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_START, GAMEPAD_PORT)
+        retroView.sendKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_START, GAMEPAD_PORT)
         gamePaused = !gamePaused
-        retroView.frameSpeed = if (gamePaused) 0 else 1
-        retroView.audioEnabled = !gamePaused
         pauseButton.text = if (gamePaused) "▶" else "Ⅱ"
         pauseButton.contentDescription =
             if (gamePaused) "Continuar jogo" else "Pausar jogo"
@@ -279,6 +283,7 @@ class MainActivity : AppCompatActivity() {
         // RETRO_DEVICE_SUBCLASS(MOUSE, 0), respectively.
         private const val RETRO_DEVICE_GAMEPAD = 0x201
         private const val RETRO_DEVICE_ZAPPER = 0x102
+        private const val GAMEPAD_PORT = 0
     }
 }
 
@@ -289,7 +294,8 @@ class MainActivity : AppCompatActivity() {
  * default handler, because that handler sends pointer input to port 1 (index 0).
  */
 private class TouchOnlyInputRouter(
-    private val retroView: GLRetroView
+    private val retroView: GLRetroView,
+    private val onOpeningScreenDismissed: () -> Unit
 ) {
     private var initialStartSent = false
 
@@ -311,6 +317,7 @@ private class TouchOnlyInputRouter(
                             KeyEvent.KEYCODE_BUTTON_START,
                             GAMEPAD_PORT
                         )
+                        onOpeningScreenDismissed()
                     } else {
                         sendZapperPointer(view.width, view.height, event.x, event.y)
                     }
