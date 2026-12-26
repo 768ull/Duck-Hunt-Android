@@ -91,7 +91,7 @@ jobs:
           fi
           mkdir -p build-apk-check
           unzip -p "$APK" lib/arm64-v8a/libmain.so > build-apk-check/libmain.so
-          llvm-nm -D build-apk-check/libmain.so | grep -F "SDL_main"
+          "$ANDROID_SDK_ROOT/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-apk-check/libmain.so | grep -F "SDL_main"
       - name: Upload original recompiled APK
         uses: actions/upload-artifact@v4
         with:
