@@ -352,11 +352,15 @@ private class TouchOnlyInputRouter(
 
     private var inputMode = InputMode.TITLE_MENU
     private var selectedMenuOption = 0
-    private var menuSelectionArmed = false
-    private var menuSelectionPending = false
-    private var confirmAfterSelection = false
-    private var gameStartRequested = false
     private var fingerDown = false
+    private var menuGestureActive = false
+    private var confirmRequested = false
+    private var selectionGestureMoved = false
+    private var lastMenuTouchY = 0f
+    private var verticalGestureRemainder = 0f
+    private var pendingSelectPulses = 0
+    private var selectPulseRunning = false
+    private var gameStartRequested = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -374,11 +378,12 @@ private class TouchOnlyInputRouter(
 
                     when (inputMode) {
                         InputMode.TITLE_MENU -> {
-                            // The title menu is controlled with SELECT/START.
-                            // Never send Zapper coordinates or show the crosshair here.
+                            // The menu never receives Zapper input.
                             releaseZapperPointer()
-                            if (position != null) {
-                                handleTitleMenuTap(position.second)
+                            if (position != null && isInsideMenuGestureArea(position.second)) {
+                                startMenuGesture(position.second)
+                            } else {
+                                menuGestureActive = false
                             }
                         }
 
@@ -393,7 +398,17 @@ private class TouchOnlyInputRouter(
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (fingerDown && inputMode == InputMode.GAMEPLAY) {
+                    if (fingerDown && inputMode == InputMode.TITLE_MENU && menuGestureActive) {
+                        val position = mapToGameViewport(
+                            view.width,
+                            view.height,
+                            event.x,
+                            event.y
+                        )
+                        if (position != null) {
+                            updateMenuGesture(position.second)
+                        }
+                    } else if (fingerDown && inputMode == InputMode.GAMEPLAY) {
                         if (!isGamePaused()) {
                             val position = mapToGameViewport(
                                 view.width,
@@ -414,8 +429,21 @@ private class TouchOnlyInputRouter(
                     }
                 }
 
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     fingerDown = false
+                    if (inputMode == InputMode.TITLE_MENU && menuGestureActive) {
+                        // Releasing the finger confirms the current arrow position.
+                        confirmRequested = true
+                        menuGestureActive = false
+                        maybeStartSelectedGame()
+                    }
+                    releaseZapperPointer()
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    fingerDown = false
+                    menuGestureActive = false
+                    confirmRequested = false
                     releaseZapperPointer()
                 }
             }
@@ -423,87 +451,107 @@ private class TouchOnlyInputRouter(
         }
     }
 
+    private fun isInsideMenuGestureArea(normalizedY: Float): Boolean {
+        return normalizedY in MENU_GESTURE_TOP..MENU_GESTURE_BOTTOM
+    }
+
+    private fun startMenuGesture(normalizedY: Float) {
+        if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
+
+        menuGestureActive = true
+        confirmRequested = false
+        selectionGestureMoved = false
+        verticalGestureRemainder = 0f
+        lastMenuTouchY = normalizedY
+    }
+
     /**
-     * The original Duck Hunt title screen uses SELECT to move the arrow and
-     * START to confirm. The user taps directly on Game A, Game B or Game C:
-     * the first tap positions the arrow; the second tap starts that choice.
+     * Dragging down advances one menu option. Dragging up moves the arrow
+     * upward; Duck Hunt's original menu advances with SELECT in one direction,
+     * so an upward step is implemented as two SELECT pulses (a three-item wrap).
      */
-    private fun handleTitleMenuTap(normalizedY: Float) {
-        if (gameStartRequested) return
+    private fun updateMenuGesture(normalizedY: Float) {
+        val delta = normalizedY - lastMenuTouchY
+        lastMenuTouchY = normalizedY
+        verticalGestureRemainder += delta
 
-        if (!menuSelectionArmed) {
-            val targetOption = menuOptionAt(normalizedY) ?: return
-            menuSelectionArmed = true
+        while (verticalGestureRemainder >= MENU_STEP_DISTANCE) {
+            moveMenuSelection(+1)
+            verticalGestureRemainder -= MENU_STEP_DISTANCE
+        }
 
-            val moves = (targetOption - selectedMenuOption + MENU_OPTION_COUNT) %
-                MENU_OPTION_COUNT
-            if (moves == 0) {
-                return
-            }
+        while (verticalGestureRemainder <= -MENU_STEP_DISTANCE) {
+            moveMenuSelection(-1)
+            verticalGestureRemainder += MENU_STEP_DISTANCE
+        }
+    }
 
-            menuSelectionPending = true
-            pendingMenuTarget = targetOption
-            sendNextSelectPulse(moves)
+    private fun moveMenuSelection(direction: Int) {
+        if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
+
+        val newOption = (selectedMenuOption + direction + MENU_OPTION_COUNT) %
+            MENU_OPTION_COUNT
+        if (newOption == selectedMenuOption) return
+
+        selectedMenuOption = newOption
+        selectionGestureMoved = true
+
+        val pulseCount = if (direction > 0) 1 else MENU_OPTION_COUNT - 1
+        pendingSelectPulses += pulseCount
+        processNextSelectPulse()
+    }
+
+    private fun processNextSelectPulse() {
+        if (selectPulseRunning || pendingSelectPulses <= 0 ||
+            inputMode != InputMode.TITLE_MENU || gameStartRequested
+        ) {
+            maybeStartSelectedGame()
             return
         }
 
-        // This is the second touch: confirm the arrow's current selection.
-        if (menuSelectionPending) {
-            confirmAfterSelection = true
-        } else {
-            beginSelectedGame()
-        }
-    }
-
-    /**
-     * The NES menu's three rows occupy stable vertical bands in the original
-     * 256x240 4:3 picture. Touching a row selects that mode without touching
-     * the Zapper input port.
-     */
-    private fun menuOptionAt(normalizedY: Float): Int? = when {
-        normalizedY in GAME_A_ROW_TOP..GAME_A_ROW_BOTTOM -> 0
-        normalizedY in GAME_B_ROW_TOP..GAME_B_ROW_BOTTOM -> 1
-        normalizedY in GAME_C_ROW_TOP..GAME_C_ROW_BOTTOM -> 2
-        else -> null
-    }
-
-    private fun sendNextSelectPulse(remaining: Int) {
-        if (inputMode != InputMode.TITLE_MENU || gameStartRequested) return
-
+        selectPulseRunning = true
         retroView.sendKeyEvent(
             KeyEvent.ACTION_DOWN,
             KeyEvent.KEYCODE_BUTTON_SELECT,
             GAMEPAD_PORT
         )
 
-        // Keep SELECT down long enough for FCEUmm to sample it on a frame.
+        // Hold SELECT across several emulator frames so the ROM sees the input.
         mainHandler.postDelayed({
             retroView.sendKeyEvent(
                 KeyEvent.ACTION_UP,
                 KeyEvent.KEYCODE_BUTTON_SELECT,
                 GAMEPAD_PORT
             )
+            pendingSelectPulses -= 1
+            selectPulseRunning = false
 
-            if (remaining > 1) {
-                mainHandler.postDelayed({
-                    sendNextSelectPulse(remaining - 1)
-                }, SELECT_REPEAT_GAP_MS)
+            if (pendingSelectPulses > 0) {
+                mainHandler.postDelayed(
+                    { processNextSelectPulse() },
+                    SELECT_REPEAT_GAP_MS
+                )
             } else {
-                selectedMenuOption = pendingMenuTarget
-                menuSelectionPending = false
-                if (confirmAfterSelection) {
-                    beginSelectedGame()
-                }
+                maybeStartSelectedGame()
             }
         }, SELECT_HOLD_MS)
     }
 
-    private var pendingMenuTarget = 0
+    private fun maybeStartSelectedGame() {
+        if (!confirmRequested || selectPulseRunning || pendingSelectPulses > 0 ||
+            gameStartRequested || inputMode != InputMode.TITLE_MENU
+        ) {
+            return
+        }
+
+        beginSelectedGame()
+    }
 
     private fun beginSelectedGame() {
         if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
 
         gameStartRequested = true
+        confirmRequested = false
         releaseZapperPointer()
 
         retroView.sendKeyEvent(
@@ -519,7 +567,8 @@ private class TouchOnlyInputRouter(
             )
             inputMode = InputMode.GAMEPLAY
             fingerDown = false
-            // Reveal the pause control only after the menu has been confirmed.
+            menuGestureActive = false
+            // The Zapper and pause button are enabled only after START confirms.
             onGameStarted()
         }, START_HOLD_MS)
     }
@@ -595,16 +644,13 @@ private class TouchOnlyInputRouter(
         private const val GAME_ASPECT_RATIO = 4f / 3f
         private const val MENU_OPTION_COUNT = 3
 
-        // Menu row positions measured from the uploaded original Duck Hunt screen.
-        private const val GAME_A_ROW_TOP = 0.52f
-        private const val GAME_A_ROW_BOTTOM = 0.62f
-        private const val GAME_B_ROW_TOP = 0.62f
-        private const val GAME_B_ROW_BOTTOM = 0.70f
-        private const val GAME_C_ROW_TOP = 0.70f
-        private const val GAME_C_ROW_BOTTOM = 0.79f
+        // Keep the swipe focused around the three original game choices.
+        private const val MENU_GESTURE_TOP = 0.38f
+        private const val MENU_GESTURE_BOTTOM = 0.68f
+        private const val MENU_STEP_DISTANCE = 0.055f
 
         private const val SELECT_HOLD_MS = 90L
-        private const val SELECT_REPEAT_GAP_MS = 110L
+        private const val SELECT_REPEAT_GAP_MS = 100L
         private const val START_HOLD_MS = 100L
     }
 }
