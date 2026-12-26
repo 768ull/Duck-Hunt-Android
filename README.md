@@ -1,30 +1,34 @@
-# Duck Hunt Android
+# Duck Hunt Android — Native Port
 
-Recriacao nativa para Android inspirada no Duck Hunt de Nintendo 8-bit.
+Este aplicativo executa o **Duck Hunt original de NES** usando a ROM fornecida neste repositório. Não é uma recriação gráfica ou uma versão com regras inventadas.
 
-## Projeto
+## Como funciona
 
-- Android nativo em Java, sem WebView e sem emulador.
-- Tela cheia, orientacao retrato e interface em pixel art.
-- O toque na tela funciona como disparo: toque diretamente no pato.
-- Cada pato permite ate tres disparos.
-- Dez patos por rodada, pontuacao e progressao de rodadas.
-- Efeitos simples de audio quando o dispositivo permite.
+- A ROM original `Duck Hunt (World).nes` é incluída nos assets do aplicativo.
+- O núcleo FCEUmm executa a ROM e preserva os gráficos, animações, fases, sons, pontuação, menus e regras originais.
+- LibretroDroid integra o núcleo de emulação à aplicação Android nativa.
+- O modo Zapper do FCEUmm é configurado para `touchscreen`.
+- Toque diretamente no pato para disparar. A posição do dedo é enviada ao jogo como coordenada da pistola Zapper.
+- A aplicação fica em tela cheia e orientação retrato. A imagem do NES mantém a proporção original, com barras pretas quando necessário.
+- Os botões A, B, SELECT e START servem para a navegação original do jogo; o disparo é feito pelo toque na imagem.
 
-## Compilar
+## Projeto e compilação
 
-Abra este repositorio no Android Studio ou execute:
+O projeto usa Kotlin/Java para a integração Android e código nativo C/C++ para o emulador.
 
-```bash
-gradle assembleDebug
-```
+O GitHub Actions:
+1. Compila o núcleo FCEUmm para Android arm64-v8a usando o NDK.
+2. Inclui a biblioteca nativa no APK.
+3. Compila a aplicação Android em modo debug.
+4. Publica o APK em Actions Artifacts e em GitHub Releases.
 
-O APK de depuracao sera gerado em:
+O APK de depuração é gerado em:
 
 `app/build/outputs/apk/debug/app-debug.apk`
 
-## GitHub Actions
+## Componentes de terceiros
 
-Cada envio para a branch `main` compila o APK, publica um artefato do workflow e cria uma Release de teste com o APK.
+- FCEUmm / libretro-fceumm: https://github.com/libretro/libretro-fceumm
+- LibretroDroid: https://github.com/Swordfish90/LibretroDroid
 
-Os arquivos `Duck Hunt (World).nes` e `Duck Hunt.zip` que ja existiam no repositorio sao mantidos sem alteracoes. O aplicativo Android nao executa a ROM: a jogabilidade foi implementada em codigo Android nativo.
+Consulte as licenças dos componentes originais antes de redistribuir builds.

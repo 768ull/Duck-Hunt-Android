@@ -1,4 +1,4 @@
-name: Android Build
+name: Native Duck Hunt Android Build
 
 on:
   push:
@@ -11,11 +11,20 @@ permissions:
 
 jobs:
   build:
-    name: Build Duck Hunt APK
+    name: Build original Duck Hunt port
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout repository
+      - name: Checkout app repository
         uses: actions/checkout@v4
+
+      - name: Checkout FCEUmm NES emulator core
+        uses: actions/checkout@v4
+        with:
+          repository: libretro/libretro-fceumm
+          ref: af9e435b9d8624d99d9b075b91d105d01c99389c
+          path: fceumm
+          submodules: recursive
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -28,10 +37,29 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@v4
         with:
-          packages: platform-tools
+          packages: "platform-tools ndk;29.0.14206865"
+
+      - name: Build native FCEUmm core for arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_BUILD="$ANDROID_SDK_ROOT/ndk/29.0.14206865/ndk-build"
+          test -x "$NDK_BUILD"
+          mkdir -p "$GITHUB_WORKSPACE/build-ndk/libs" "$GITHUB_WORKSPACE/build-ndk/obj"
+          "$NDK_BUILD" -C fceumm/jni \
+            NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=Android.mk \
+            APP_ABI=arm64-v8a \
+            APP_PLATFORM=android-23 \
+            NDK_LIBS_OUT="$GITHUB_WORKSPACE/build-ndk/libs" \
+            NDK_OUT="$GITHUB_WORKSPACE/build-ndk/obj"
+          test -s build-ndk/libs/arm64-v8a/libretro.so
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp build-ndk/libs/arm64-v8a/libretro.so \
+            app/src/main/jniLibs/arm64-v8a/libfceumm_libretro_android.so
 
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
@@ -51,8 +79,8 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: duck-hunt-build-${{ github.run_number }}
-          name: Duck Hunt Android - Build ${{ github.run_number }}
+          tag_name: duck-hunt-native-build-${{ github.run_number }}
+          name: Duck Hunt Android - Native Port ${{ github.run_number }}
           target_commitish: main
           prerelease: true
           generate_release_notes: true
