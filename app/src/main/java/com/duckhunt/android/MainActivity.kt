@@ -277,7 +277,7 @@ class MainActivity : AppCompatActivity() {
 
         // libretro.h: RETRO_DEVICE_SUBCLASS(JOYPAD, 1) and
         // RETRO_DEVICE_SUBCLASS(MOUSE, 0), respectively.
-        private const val RETRO_DEVICE_GAMEPAD = 0x101
+        private const val RETRO_DEVICE_GAMEPAD = 0x201
         private const val RETRO_DEVICE_ZAPPER = 0x102
     }
 }
