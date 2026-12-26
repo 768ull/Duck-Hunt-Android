@@ -104,6 +104,20 @@ static int duckhunt_android_uncompress2(Bytef *dest, uLongf *dest_len,
 """
     )
 
+    # Android NDK libc++ cannot construct filesystem::path directly from
+    # std::u8string (char8_t). Paths are UTF-8 on Android's POSIX filesystem;
+    # bridge through std::string only for Android, preserving upstream elsewhere.
+    diagnostics = args.engine_root / "external/shared-cores/recomp-diagnostics-core/src/session_c.cpp"
+    replace_once(
+        diagnostics,
+        "  return fs::path(u);",
+        """#if defined(__ANDROID__)
+  return fs::path(std::string(reinterpret_cast<const char *>(u.data()), u.size()));
+#else
+  return fs::path(u);
+#endif"""
+    )
+
     sdl = args.engine_root / "runner/cyc/cyc_sdl.c"
     replace_once(
         sdl,
