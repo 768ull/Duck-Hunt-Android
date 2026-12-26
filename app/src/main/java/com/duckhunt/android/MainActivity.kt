@@ -345,70 +345,55 @@ private class TouchOnlyInputRouter(
     private val isGamePaused: () -> Boolean,
     private val onGameStarted: () -> Unit
 ) {
-    private var initialStartSent = false
+    private enum class InputMode {
+        TITLE_MENU,
+        GAMEPLAY
+    }
+
+    private var inputMode = InputMode.TITLE_MENU
+    private var selectedMenuOption = 0
+    private var menuSelectionArmed = false
+    private var menuSelectionPending = false
+    private var confirmAfterSelection = false
+    private var gameStartRequested = false
     private var fingerDown = false
-    private var validMenuSelections = 0
-    private var pauseButtonShown = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val revealPauseButton = Runnable {
-        if (!pauseButtonShown && !isGamePaused() &&
-            validMenuSelections >= MIN_MENU_SELECTIONS
-        ) {
-            pauseButtonShown = true
-            onGameStarted()
-        }
-    }
 
     fun attach() {
         retroView.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    if (!initialStartSent) {
-                        // Ignore taps in the black side/top bars. The opening
-                        // START action is accepted only inside the actual 4:3 image.
-                        if (mapToGameViewport(
-                                view.width,
-                                view.height,
-                                event.x,
-                                event.y
-                            ) != null
-                        ) {
-                            initialStartSent = true
-                            retroView.sendKeyEvent(
-                                KeyEvent.ACTION_DOWN,
-                                KeyEvent.KEYCODE_BUTTON_START,
-                                GAMEPAD_PORT
-                            )
-                            retroView.sendKeyEvent(
-                                KeyEvent.ACTION_UP,
-                                KeyEvent.KEYCODE_BUTTON_START,
-                                GAMEPAD_PORT
-                            )
-                        }
-                    } else {
-                        fingerDown = true
-                        if (!isGamePaused()) {
-                            val position = mapToGameViewport(
-                                view.width,
-                                view.height,
-                                event.x,
-                                event.y
-                            )
+                    fingerDown = true
+                    val position = mapToGameViewport(
+                        view.width,
+                        view.height,
+                        event.x,
+                        event.y
+                    )
+
+                    when (inputMode) {
+                        InputMode.TITLE_MENU -> {
+                            // The title menu is controlled with SELECT/START.
+                            // Never send Zapper coordinates or show the crosshair here.
+                            releaseZapperPointer()
                             if (position != null) {
+                                handleTitleMenuTap(position.second)
+                            }
+                        }
+
+                        InputMode.GAMEPLAY -> {
+                            if (!isGamePaused() && position != null) {
                                 sendZapperPosition(position)
-                                registerMenuSelection()
                             } else {
                                 releaseZapperPointer()
                             }
-                        } else {
-                            releaseZapperPointer()
                         }
                     }
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (fingerDown && initialStartSent) {
+                    if (fingerDown && inputMode == InputMode.GAMEPLAY) {
                         if (!isGamePaused()) {
                             val position = mapToGameViewport(
                                 view.width,
@@ -419,8 +404,8 @@ private class TouchOnlyInputRouter(
                             if (position != null) {
                                 sendZapperPosition(position)
                             } else {
-                                // Crossing into a black bar releases the
-                                // trigger immediately; it never clamps to an edge.
+                                // Leaving the 4:3 image releases the trigger.
+                                // Black bars can never be treated as a shot.
                                 releaseZapperPointer()
                             }
                         } else {
@@ -439,23 +424,104 @@ private class TouchOnlyInputRouter(
     }
 
     /**
-     * Duck Hunt has a mode-selection screen followed by a game/duck selection
-     * screen. The first title-screen touch only advances the title. Keep the
-     * pause control hidden while those selections are being made, then reveal
-     * it after the game transition has had time to finish. A longer fallback
-     * also supports modes that use only one selection.
+     * The original Duck Hunt title screen uses SELECT to move the arrow and
+     * START to confirm. The user taps directly on Game A, Game B or Game C:
+     * the first tap positions the arrow; the second tap starts that choice.
      */
-    private fun registerMenuSelection() {
-        if (pauseButtonShown) return
+    private fun handleTitleMenuTap(normalizedY: Float) {
+        if (gameStartRequested) return
 
-        validMenuSelections += 1
-        mainHandler.removeCallbacks(revealPauseButton)
+        if (!menuSelectionArmed) {
+            val targetOption = menuOptionAt(normalizedY) ?: return
+            menuSelectionArmed = true
 
-        val delay = when {
-            validMenuSelections >= MIN_MENU_SELECTIONS -> GAME_START_DELAY_MS
-            else -> SINGLE_SELECTION_FALLBACK_MS
+            val moves = (targetOption - selectedMenuOption + MENU_OPTION_COUNT) %
+                MENU_OPTION_COUNT
+            if (moves == 0) {
+                return
+            }
+
+            menuSelectionPending = true
+            pendingMenuTarget = targetOption
+            sendNextSelectPulse(moves)
+            return
         }
-        mainHandler.postDelayed(revealPauseButton, delay)
+
+        // This is the second touch: confirm the arrow's current selection.
+        if (menuSelectionPending) {
+            confirmAfterSelection = true
+        } else {
+            beginSelectedGame()
+        }
+    }
+
+    /**
+     * The NES menu's three rows occupy stable vertical bands in the original
+     * 256x240 4:3 picture. Touching a row selects that mode without touching
+     * the Zapper input port.
+     */
+    private fun menuOptionAt(normalizedY: Float): Int? = when {
+        normalizedY in GAME_A_ROW_TOP..GAME_A_ROW_BOTTOM -> 0
+        normalizedY in GAME_B_ROW_TOP..GAME_B_ROW_BOTTOM -> 1
+        normalizedY in GAME_C_ROW_TOP..GAME_C_ROW_BOTTOM -> 2
+        else -> null
+    }
+
+    private fun sendNextSelectPulse(remaining: Int) {
+        if (inputMode != InputMode.TITLE_MENU || gameStartRequested) return
+
+        retroView.sendKeyEvent(
+            KeyEvent.ACTION_DOWN,
+            KeyEvent.KEYCODE_BUTTON_SELECT,
+            GAMEPAD_PORT
+        )
+
+        // Keep SELECT down long enough for FCEUmm to sample it on a frame.
+        mainHandler.postDelayed({
+            retroView.sendKeyEvent(
+                KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_BUTTON_SELECT,
+                GAMEPAD_PORT
+            )
+
+            if (remaining > 1) {
+                mainHandler.postDelayed({
+                    sendNextSelectPulse(remaining - 1)
+                }, SELECT_REPEAT_GAP_MS)
+            } else {
+                selectedMenuOption = pendingMenuTarget
+                menuSelectionPending = false
+                if (confirmAfterSelection) {
+                    beginSelectedGame()
+                }
+            }
+        }, SELECT_HOLD_MS)
+    }
+
+    private var pendingMenuTarget = 0
+
+    private fun beginSelectedGame() {
+        if (gameStartRequested || inputMode != InputMode.TITLE_MENU) return
+
+        gameStartRequested = true
+        releaseZapperPointer()
+
+        retroView.sendKeyEvent(
+            KeyEvent.ACTION_DOWN,
+            KeyEvent.KEYCODE_BUTTON_START,
+            GAMEPAD_PORT
+        )
+        mainHandler.postDelayed({
+            retroView.sendKeyEvent(
+                KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_BUTTON_START,
+                GAMEPAD_PORT
+            )
+            inputMode = InputMode.GAMEPLAY
+            fingerDown = false
+            // Reveal the pause control only after the menu has been confirmed.
+            onGameStarted()
+        }, START_HOLD_MS)
     }
 
     private fun sendZapperPosition(position: Pair<Float, Float>) {
@@ -527,8 +593,18 @@ private class TouchOnlyInputRouter(
         private const val GAMEPAD_PORT = 0
         private const val ZAPPER_PORT = 1
         private const val GAME_ASPECT_RATIO = 4f / 3f
-        private const val MIN_MENU_SELECTIONS = 2
-        private const val GAME_START_DELAY_MS = 2_800L
-        private const val SINGLE_SELECTION_FALLBACK_MS = 8_000L
+        private const val MENU_OPTION_COUNT = 3
+
+        // Menu row positions measured from the uploaded original Duck Hunt screen.
+        private const val GAME_A_ROW_TOP = 0.52f
+        private const val GAME_A_ROW_BOTTOM = 0.62f
+        private const val GAME_B_ROW_TOP = 0.62f
+        private const val GAME_B_ROW_BOTTOM = 0.70f
+        private const val GAME_C_ROW_TOP = 0.70f
+        private const val GAME_C_ROW_BOTTOM = 0.79f
+
+        private const val SELECT_HOLD_MS = 90L
+        private const val SELECT_REPEAT_GAP_MS = 110L
+        private const val START_HOLD_MS = 100L
     }
 }
