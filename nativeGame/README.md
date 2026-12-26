@@ -12,8 +12,10 @@ This is a static recompilation, not a conventional Libretro/FCEUmm emulator APK.
 
 Touch movement supplies the coordinates for the original Zapper path; a tap presses and releases the trigger. SDL Android also provides Bluetooth and USB-OTG gamepad events.
 
+The Android host deliberately skips desktop mod-catalog initialization because this APK ships without the desktop mod launcher or mod packages. Native startup diagnostics are stored in the app-private `files/nesrecomp/diagnostics` folder. The Android CI workflow launches the x86_64 build in an emulator and requires a completed first NES frame before uploading the APK.
+
 Package ID: com.duckhunt.touch  
-Version: 1.1.0  
+Version: 1.1.2  
 ABI: arm64-v8a
 
 Licensing: DuckHuntNESRecomp/NESRecomp uses PolyForm Noncommercial terms and additional permissions; SDL2 retains its zlib license. These terms do not grant rights to Nintendo's game or ROM. The build uses the ROM already supplied in this repository. Do not distribute the ROM or APK commercially without the necessary rights.

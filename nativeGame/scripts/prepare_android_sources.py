@@ -21,6 +21,11 @@ def main() -> None:
     project = args.engine_root / "runner/cyc/project.cmake"
     replace_once(
         project,
+        "    if(CYC_MODS OR (NOT CYC_HEADLESS AND NOT NESRECOMP_HEADLESS))\n        set(_nes_mods TRUE)\n    endif()",
+        "    if(NOT ANDROID AND (CYC_MODS OR (NOT CYC_HEADLESS AND NOT NESRECOMP_HEADLESS)))\n        set(_nes_mods TRUE)\n    endif()"
+    )
+    replace_once(
+        project,
         "    add_executable(" + D + "{target} " + D + "{NESRECOMP_CYC_SOURCES} " + D + "{_nes_program_sources})",
         """    if(ANDROID)
         add_library(""" + D + """{target} SHARED """ + D + """{NESRECOMP_CYC_SOURCES} """ + D + """{_nes_program_sources})
@@ -138,6 +143,61 @@ static int duckhunt_android_uncompress2(Bytef *dest, uLongf *dest_len,
     bool aiming = s_set.zapper_mouse && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MOUSE_FOCUS);
 #endif"""
     )
+    # Android does not ship the desktop mod launcher or a populated mod catalog.
+    # Skip that desktop-only startup branch rather than passing an empty mods folder.
+    replace_once(
+        sdl,
+        """    /* Explicit catalogs use the same path in the launcher and direct SDL QA.
+     * Otherwise retain the catalog beside the executable. */
+    char mods[1100], err[600];
+    if(s_mods_root) {
+        if(snprintf(mods,sizeof mods,"%s",s_mods_root)>=(int)sizeof mods) {
+            fprintf(stderr,"Mods catalog path is too long\\n");return 2;
+        }
+    } else exe_path(mods, sizeof(mods), "mods");
+    if (!cyc_session_mods_init(mods, err, sizeof(err))) {
+        fprintf(stderr, "%s\\n", err);
+        cyc_sdl_error_box("Mods", err);
+        return 2;
+    }
+""",
+        """#if !defined(__ANDROID__)
+    /* Desktop builds may have a complete, user-managed mods catalog. Android
+     * ships no mod UI or packages, so do not open a fabricated empty catalog. */
+    char mods[1100], err[600];
+    if(s_mods_root) {
+        if(snprintf(mods,sizeof mods,"%s",s_mods_root)>=(int)sizeof mods) {
+            fprintf(stderr,"Mods catalog path is too long\\n");return 2;
+        }
+    } else exe_path(mods, sizeof(mods), "mods");
+    if (!cyc_session_mods_init(mods, err, sizeof(err))) {
+        fprintf(stderr, "%s\\n", err);
+        cyc_sdl_error_box("Mods", err);
+        return 2;
+    }
+#else
+    cyc_diagnostics_note("Android: desktop mod catalog initialization skipped");
+#endif
+"""
+    )
+
+    # The marker is emitted only after the genuine NES machine has completed
+    # its first emulated frame; CI checks this through app-private diagnostics.
+    replace_once(
+        sdl,
+        """            cyc_session_frame_end();
+            s_pace_extras_done = SDL_GetPerformanceCounter();
+            cyc_replay_frame_end();
+            frames++;""",
+        """            cyc_session_frame_end();
+            s_pace_extras_done = SDL_GetPerformanceCounter();
+            cyc_replay_frame_end();
+#if defined(__ANDROID__)
+            if (frames == 0) cyc_diagnostics_note("Android runtime: first NES frame completed");
+#endif
+            frames++;"""
+    )
+
     print("Applied Android SDLActivity, SDL_main and original Zapper touch adaptations.")
 
 if __name__ == "__main__":

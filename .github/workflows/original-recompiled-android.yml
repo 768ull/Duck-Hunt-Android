@@ -84,6 +84,8 @@ jobs:
           test -s "$APK"
           unzip -l "$APK" | grep -F "lib/arm64-v8a/libmain.so"
           unzip -l "$APK" | grep -F "lib/arm64-v8a/libSDL2.so"
+          unzip -l "$APK" | grep -F "lib/x86_64/libmain.so"
+          unzip -l "$APK" | grep -F "lib/x86_64/libSDL2.so"
           unzip -l "$APK" | grep -F "assets/Duck Hunt (World).nes"
           if unzip -l "$APK" | grep -E "libfceumm|libretrodroid|libretro"; then
             echo "The APK unexpectedly contains the previous Libretro emulator."
@@ -92,6 +94,55 @@ jobs:
           mkdir -p build-apk-check
           unzip -p "$APK" lib/arm64-v8a/libmain.so > build-apk-check/libmain.so
           "$ANDROID_SDK_ROOT/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-apk-check/libmain.so | grep -F "SDL_main"
+      - name: Smoke-test launch and first NES frame in Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            APK=nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
+            PACKAGE=com.duckhunt.touch.debug
+            adb install -r "$APK"
+            adb logcat -c
+            adb shell am force-stop "$PACKAGE" || true
+            adb shell am start -n "$PACKAGE/com.duckhunt.original.DuckHuntActivity"
+            FIRST_FRAME=""
+            LOG_FILE=""
+            for attempt in $(seq 1 30); do
+              sleep 1
+              LOG_FILE="$(adb shell run-as "$PACKAGE" sh -c 'for f in files/nesrecomp/diagnostics/*.log; do [ -f "$f" ] && echo "$f"; done' 2>/dev/null | tr -d '\r' | tail -n 1)"
+              if [ -n "$LOG_FILE" ] && adb shell run-as "$PACKAGE" cat "$LOG_FILE" 2>/dev/null | grep -Fq "Android runtime: first NES frame completed"; then
+                FIRST_FRAME=yes
+                break
+              fi
+            done
+            adb logcat -d -v time > duckhunt-android-logcat.txt
+            if [ "$FIRST_FRAME" != "yes" ]; then
+              echo "Duck Hunt did not complete its first NES frame in the Android emulator."
+              if [ -n "$LOG_FILE" ]; then
+                adb shell run-as "$PACKAGE" cat "$LOG_FILE" > duckhunt-native-runtime.txt || true
+                cat duckhunt-native-runtime.txt || true
+              fi
+              cat duckhunt-android-logcat.txt
+              exit 1
+            fi
+            adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | grep -F "$PACKAGE"
+            echo "PASS: Duck Hunt completed its first NES frame and remained active."
+      - name: Upload Android runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Duck-Hunt-Android-runtime-test-logs
+          path: |
+            duckhunt-android-logcat.txt
+            duckhunt-native-runtime.txt
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Upload original recompiled APK
         uses: actions/upload-artifact@v4
         with:

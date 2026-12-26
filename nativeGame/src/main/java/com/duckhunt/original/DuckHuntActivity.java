@@ -1,6 +1,8 @@
 package com.duckhunt.original;
 
 import android.os.Bundle;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 import android.widget.Toast;
 import org.libsdl.app.SDLActivity;
@@ -16,7 +18,6 @@ public final class DuckHuntActivity extends SDLActivity {
     private static final long ROM_SIZE = 24592L;
     private String romPath;
     private String configPath;
-    private String modsPath;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,14 +44,20 @@ public final class DuckHuntActivity extends SDLActivity {
             throw new IOException("Could not create the app-private NESRecomp data folder.");
         }
 
-        File modsRoot = new File(runtimeRoot, "mods");
-        if (!modsRoot.isDirectory() && !modsRoot.mkdirs()) {
-            throw new IOException("Could not create the app-private mods folder.");
+        File diagnosticsRoot = new File(runtimeRoot, "diagnostics");
+        if (!diagnosticsRoot.isDirectory() && !diagnosticsRoot.mkdirs()) {
+            throw new IOException("Could not create the app-private diagnostics folder.");
         }
 
         configPath = new File(runtimeRoot, "config.ini").getAbsolutePath();
-        modsPath = modsRoot.getAbsolutePath();
-        Log.i(TAG, "Using app-private writable runtime paths.");
+        try {
+            // /proc/self/exe resolves to app_process on Android; its system
+            // directory is read-only, so route native diagnostics to app data.
+            Os.setenv("NESRECOMP_DIAGNOSTICS_DIR", diagnosticsRoot.getAbsolutePath(), true);
+        } catch (ErrnoException e) {
+            Log.w(TAG, "Could not configure native diagnostics directory", e);
+        }
+        Log.i(TAG, "Using app-private writable runtime and diagnostics paths.");
     }
 
     private String installRomFromAssets() throws IOException {
@@ -83,15 +90,14 @@ public final class DuckHuntActivity extends SDLActivity {
 
     @Override
     protected String[] getArguments() {
-        if (romPath == null || configPath == null || modsPath == null) {
+        if (romPath == null || configPath == null) {
             return new String[0];
         }
 
         // String[] preserves paths as individual arguments, including spaces.
         return new String[] {
             romPath,
-            "--config", configPath,
-            "--mods-root", modsPath
+            "--config", configPath
         };
     }
 }
