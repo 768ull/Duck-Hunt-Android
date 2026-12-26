@@ -14,8 +14,9 @@ permissions:
 
 jobs:
   build:
-    name: Recompile original 6502 game and package Android APK
+    name: Build and preserve the original recompiled APK
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout this project branch
         uses: actions/checkout@v4
@@ -34,6 +35,24 @@ jobs:
           repository: libsdl-org/SDL
           ref: SDL2
           path: external/SDL2
+      - name: Record native source revisions for reusable build cache
+        id: source-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEY="$(git -C upstream/DuckHuntNESRecomp rev-parse HEAD)-$(git -C upstream/DuckHuntNESRecomp/nesrecomp rev-parse HEAD)-$(git -C external/SDL2 rev-parse HEAD)"
+          echo "cache_key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "Native source cache key: $KEY"
+      - name: Restore host compiler and Android native build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            host-recompiler/
+            nativeGame/.cxx/
+            nativeGame/build/
+          key: duckhunt-${{ runner.os }}-${{ hashFiles('nativeGame/**', 'app/src/main/assets/Duck Hunt (World).nes') }}-${{ steps.source-versions.outputs.cache_key }}
+          restore-keys: |
+            duckhunt-${{ runner.os }}-${{ hashFiles('nativeGame/**', 'app/src/main/assets/Duck Hunt (World).nes') }}-
       - name: Stage SDLActivity Java classes and supplied ROM asset
         shell: bash
         run: |
@@ -53,7 +72,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Build host-side NESRecomp compiler
+      - name: Build or reuse host-side NESRecomp compiler
         shell: bash
         run: |
           set -euo pipefail
@@ -62,7 +81,7 @@ jobs:
           RECOMPILER="$(find host-recompiler -type f -name NESRecomp -perm -111 | head -n 1)"
           test -n "$RECOMPILER"
           echo "NESRECOMP_HOST_COMPILER=$GITHUB_WORKSPACE/$RECOMPILER" >> "$GITHUB_ENV"
-          echo "Built host compiler: $RECOMPILER"
+          echo "Host compiler ready: $RECOMPILER"
       - name: Set up Android SDK, NDK and CMake
         uses: android-actions/setup-android@v4
         with:
@@ -72,11 +91,11 @@ jobs:
         with:
           gradle-version: "8.11.1"
           validate-wrappers: false
-      - name: Build original recompiled Android APK
+      - name: Build or reuse original recompiled Android APK
         run: |
           gradle --no-daemon --max-workers=2 :nativeGame:assembleDebug \
             -PnesRecompHostCompiler="$NESRECOMP_HOST_COMPILER"
-      - name: Verify APK contains the native recompiled program and SDL2, not Libretro
+      - name: Verify both Android ABIs and original game payload
         shell: bash
         run: |
           set -euo pipefail
@@ -94,19 +113,44 @@ jobs:
           mkdir -p build-apk-check
           unzip -p "$APK" lib/arm64-v8a/libmain.so > build-apk-check/libmain.so
           "$ANDROID_SDK_ROOT/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-apk-check/libmain.so | grep -F "SDL_main"
+      - name: Save APK before any emulator test
+        uses: actions/upload-artifact@v4
+        with:
+          name: Duck-Hunt-Original-Recompiled-Android-debug
+          path: nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke-test:
+    name: Resume by testing the saved APK in Android emulator
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Download the APK produced by the successful build job
+        uses: actions/download-artifact@v4
+        with:
+          name: Duck-Hunt-Original-Recompiled-Android-debug
+          path: dist
       - name: Smoke-test launch and first NES frame in Android emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # GitHub Linux runners do not expose KVM; explicitly allow the
+          # emulator's software CPU translator instead of making it exit
+          # immediately with "Software CPU emulation (-accel off) is not supported".
+          ANDROID_I_WANT_MY_TCG: "yes"
         with:
           api-level: 35
           target: google_apis
           arch: x86_64
           profile: pixel_2
-          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -no-snapshot
           disable-animations: true
           script: |
             set -euo pipefail
-            APK=nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
+            APK=dist/nativeGame-debug.apk
             PACKAGE=com.duckhunt.touch.debug
+            test -s "$APK"
             adb install -r "$APK"
             adb logcat -c
             adb shell am force-stop "$PACKAGE" || true
@@ -133,7 +177,7 @@ jobs:
             fi
             adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | grep -F "$PACKAGE"
             echo "PASS: Duck Hunt completed its first NES frame and remained active."
-      - name: Upload Android runtime diagnostics
+      - name: Preserve emulator diagnostics even if startup fails
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -143,10 +187,3 @@ jobs:
             duckhunt-native-runtime.txt
           if-no-files-found: ignore
           retention-days: 7
-      - name: Upload original recompiled APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: Duck-Hunt-Original-Recompiled-Android-debug
-          path: nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
-          if-no-files-found: error
-          retention-days: 30
