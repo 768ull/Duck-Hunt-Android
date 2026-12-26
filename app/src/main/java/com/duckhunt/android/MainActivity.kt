@@ -196,10 +196,10 @@ class MainActivity : AppCompatActivity() {
             label: String,
             description: String,
             accentColor: Int,
-            textSize: Float
+            fontSizeSp: Float
         ): TextView = TextView(this).apply {
             text = label
-            textSize = textSize
+            this.textSize = fontSizeSp
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(accentColor)
             gravity = Gravity.CENTER
@@ -314,22 +314,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
         inputRouter.attach()
 
-            retroView = retroView,
-            isGamePaused = { gamePaused },
-            onGameStarted = {
-                // Keep the NES Zapper reticle hidden in the title menu.
-                retroView.queueEvent {
-                    retroView.updateVariables(
-                        Variable(
-                            key = "fceumm_show_crosshair",
-                            value = "enabled",
-                            description = "Show the Zapper aiming reticle during gameplay"
-                        )
-                    )
-                }
-                pauseButton.visibility = View.VISIBLE
-            }
-        ).attach()
         observeEmulator()
     }
 
