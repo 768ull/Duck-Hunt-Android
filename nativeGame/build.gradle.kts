@@ -1,67 +1,47 @@
-import java.io.File
-import java.util.Properties
-
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
-
-val signingPropertiesPath = System.getenv("DUCK_HUNT_TOUCH_SIGNING_PROPERTIES")
-val signingPropertiesFile = signingPropertiesPath?.let { File(it) }?.takeIf { it.isFile }
-val signingProperties = Properties().apply {
-    if (signingPropertiesFile != null) signingPropertiesFile.inputStream().use { load(it) }
-}
-val releaseStoreFile = signingPropertiesFile?.parentFile?.let { parent ->
-    signingProperties.getProperty("storeFile")?.let { File(parent, it) }
-}
-val hasReleaseSigning = signingPropertiesFile != null &&
-    releaseStoreFile?.isFile == true &&
-    !signingProperties.getProperty("storePassword").isNullOrBlank() &&
-    !signingProperties.getProperty("keyAlias").isNullOrBlank() &&
-    !signingProperties.getProperty("keyPassword").isNullOrBlank()
 
 android {
-    namespace = "com.duckhunt.touch"
+    namespace = "org.libsdl.app"
     compileSdk = 35
-
+    ndkVersion = "25.2.9519653"
     defaultConfig {
         applicationId = "com.duckhunt.touch"
-        minSdk = 23
+        minSdk = 21
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
+        ndk { abiFilters += listOf("arm64-v8a") }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    "-DSDL_SOURCE_ROOT=${rootProject.projectDir}/external/SDL2",
+                    "-DDUCKHUNT_GAME_ROOT=${rootProject.projectDir}/upstream/DuckHuntNESRecomp",
+                    "-DNESROM_PATH=${projectDir}/src/main/assets/Duck Hunt (World).nes",
+                    "-DNESRECOMP_HOST_COMPILER=${providers.gradleProperty("nesRecompHostCompiler").orElse("").get()}"
+                )
+                cppFlags += listOf("-std=c++17")
+            }
+        }
     }
-
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+    sourceSets { getByName("main") { assets.srcDirs("src/main/assets") } }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-
-    kotlinOptions { jvmTarget = "17" }
-
-    if (hasReleaseSigning) {
-        signingConfigs {
-            create("touchRelease") {
-                storeFile = releaseStoreFile
-                storePassword = signingProperties.getProperty("storePassword")
-                keyAlias = signingProperties.getProperty("keyAlias")
-                keyPassword = signingProperties.getProperty("keyPassword")
-            }
-        }
-    }
-
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
         }
-        release {
-            isMinifyEnabled = false
-            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("touchRelease")
-        }
+        release { isMinifyEnabled = false }
     }
-}
-
-dependencies {
-    // Intentionally empty: this edition has no emulator or native core dependency.
+    packaging { jniLibs { useLegacyPackaging = false } }
 }

@@ -1,0 +1,100 @@
+name: Duck Hunt Original Recompiled - Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - duck-hunt-original-recompiled
+    paths:
+      - "nativeGame/**"
+      - ".github/workflows/original-recompiled-android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Recompile original 6502 game and package Android APK
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this project branch
+        uses: actions/checkout@v4
+        with:
+          ref: duck-hunt-original-recompiled
+      - name: Checkout DuckHuntNESRecomp and its pinned submodules
+        uses: actions/checkout@v4
+        with:
+          repository: mstan/DuckHuntNESRecomp
+          ref: master
+          path: upstream/DuckHuntNESRecomp
+          submodules: recursive
+      - name: Checkout SDL2 Android platform layer
+        uses: actions/checkout@v4
+        with:
+          repository: libsdl-org/SDL
+          ref: SDL2
+          path: external/SDL2
+      - name: Stage SDLActivity Java classes and supplied ROM asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p nativeGame/src/main/java/org/libsdl
+          cp -R external/SDL2/android-project/app/src/main/java/org/libsdl/app nativeGame/src/main/java/org/libsdl/
+          mkdir -p nativeGame/src/main/assets
+          cp "app/src/main/assets/Duck Hunt (World).nes" "nativeGame/src/main/assets/Duck Hunt (World).nes"
+          test "$(stat -c %s "nativeGame/src/main/assets/Duck Hunt (World).nes")" = "24592"
+      - name: Patch only Android host integration points
+        run: |
+          python3 nativeGame/scripts/prepare_android_sources.py \
+            --game-root "$GITHUB_WORKSPACE/upstream/DuckHuntNESRecomp" \
+            --engine-root "$GITHUB_WORKSPACE/upstream/DuckHuntNESRecomp/nesrecomp"
+      - name: Set up host JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build host-side NESRecomp compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S upstream/DuckHuntNESRecomp/nesrecomp/recompiler -B host-recompiler -DCMAKE_BUILD_TYPE=Release
+          cmake --build host-recompiler --config Release --parallel 2
+          RECOMPILER="$(find host-recompiler -type f -name NESRecomp -perm -111 | head -n 1)"
+          test -n "$RECOMPILER"
+          echo "NESRECOMP_HOST_COMPILER=$GITHUB_WORKSPACE/$RECOMPILER" >> "$GITHUB_ENV"
+          echo "Built host compiler: $RECOMPILER"
+      - name: Set up Android SDK, NDK and CMake
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 cmake;3.22.1 ndk;25.2.9519653"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build original recompiled Android APK
+        run: |
+          gradle --no-daemon --max-workers=2 :nativeGame:assembleDebug \
+            -PnesRecompHostCompiler="$NESRECOMP_HOST_COMPILER"
+      - name: Verify APK contains the native recompiled program and SDL2, not Libretro
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
+          test -s "$APK"
+          unzip -l "$APK" | grep -F "lib/arm64-v8a/libmain.so"
+          unzip -l "$APK" | grep -F "lib/arm64-v8a/libSDL2.so"
+          unzip -l "$APK" | grep -F "assets/Duck Hunt (World).nes"
+          if unzip -l "$APK" | grep -E "libfceumm|libretrodroid|libretro"; then
+            echo "The APK unexpectedly contains the previous Libretro emulator."
+            exit 1
+          fi
+          mkdir -p build-apk-check
+          unzip -p "$APK" lib/arm64-v8a/libmain.so > build-apk-check/libmain.so
+          llvm-nm -D build-apk-check/libmain.so | grep -F "SDL_main"
+      - name: Upload original recompiled APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Duck-Hunt-Original-Recompiled-Android-debug
+          path: nativeGame/build/outputs/apk/debug/nativeGame-debug.apk
+          if-no-files-found: error
+          retention-days: 30

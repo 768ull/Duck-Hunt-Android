@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Patch only the Android host boundary; preserve upstream game/runtime logic."""
+from pathlib import Path
+import argparse
+
+D = "$"
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(f"Expected exactly one anchor in {path}; found {count}: {old[:100]!r}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--game-root", required=True, type=Path)
+    parser.add_argument("--engine-root", required=True, type=Path)
+    args = parser.parse_args()
+
+    project = args.engine_root / "runner/cyc/project.cmake"
+    replace_once(
+        project,
+        "    add_executable(" + D + "{target} " + D + "{NESRECOMP_CYC_SOURCES} " + D + "{_nes_program_sources})",
+        """    if(ANDROID)
+        add_library(""" + D + """{target} SHARED """ + D + """{NESRECOMP_CYC_SOURCES} """ + D + """{_nes_program_sources})
+        set_target_properties(""" + D + """{target} PROPERTIES OUTPUT_NAME "main")
+    else()
+        add_executable(""" + D + """{target} """ + D + """{NESRECOMP_CYC_SOURCES} """ + D + """{_nes_program_sources})
+    endif()"""
+    )
+
+    cyc = args.engine_root / "runner/cyc/cyc.cmake"
+    replace_once(
+        cyc,
+        "    find_package(SDL2 CONFIG QUIET)\n",
+        """    if(ANDROID)
+        if(TARGET SDL2::SDL2)
+            set(SDL2_FOUND TRUE)
+        endif()
+    else()
+        find_package(SDL2 CONFIG QUIET)
+    endif()
+"""
+    )
+    replace_once(
+        cyc,
+        "    target_link_libraries(" + D + "{target} PRIVATE SDL2::SDL2)\n",
+        """    target_link_libraries(""" + D + """{target} PRIVATE SDL2::SDL2)
+    if(ANDROID AND TARGET SDL2::SDL2main)
+        target_link_libraries(""" + D + """{target} PRIVATE SDL2::SDL2main)
+    endif()
+"""
+    )
+
+    host = args.engine_root / "runner/cyc/cyc_host.c"
+    replace_once(
+        host,
+        "#ifndef CYC_ORACLE\nint main(int argc, char **argv)\n{\n#ifdef CYC_STARTUP_DIAGNOSTICS",
+        """#ifndef CYC_ORACLE
+#if defined(__ANDROID__)
+int SDL_main(int argc, char **argv)
+#else
+int main(int argc, char **argv)
+#endif
+{
+#ifdef CYC_STARTUP_DIAGNOSTICS"""
+    )
+
+    sdl = args.engine_root / "runner/cyc/cyc_sdl.c"
+    replace_once(
+        sdl,
+        "    SDL_SetMainReady();\n",
+        """    SDL_SetMainReady();
+#if defined(__ANDROID__)
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+#endif
+"""
+    )
+    replace_once(
+        sdl,
+        "    bool aiming = s_set.zapper_mouse && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MOUSE_FOCUS);",
+        """#if defined(__ANDROID__)
+    /* The Android touchscreen has no desktop mouse-focus transition. */
+    bool aiming = s_set.zapper_mouse;
+#else
+    bool aiming = s_set.zapper_mouse && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_MOUSE_FOCUS);
+#endif"""
+    )
+    print("Applied Android SDLActivity, SDL_main and original Zapper touch adaptations.")
+
+if __name__ == "__main__":
+    main()
