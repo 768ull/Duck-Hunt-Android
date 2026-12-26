@@ -2,6 +2,7 @@ package com.duckhunt.android
 
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.Typeface
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
@@ -28,6 +29,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var retroView: GLRetroView
     private lateinit var statusText: TextView
     private lateinit var pauseButton: TextView
+    private lateinit var pauseOverlay: TextView
     private var gamePaused = false
     private var controllersConfigured = false
 
@@ -145,8 +147,38 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        // Independent app-owned PAUSE layer. It stays above the frozen game frame.
+        pauseOverlay = TextView(this).apply {
+            text = "PAUSE"
+            textSize = 30f
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(30), dp(14), dp(30), dp(14))
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            elevation = dp(12).toFloat()
+            background = GradientDrawable().apply {
+                setColor(0xE6000000.toInt())
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(2), 0xFFFFD54F.toInt())
+            }
+        }
+        root.addView(
+            pauseOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+
         setContentView(root)
-        TouchOnlyInputRouter(retroView) {
+        TouchOnlyInputRouter(
+            retroView = retroView,
+            isGamePaused = { gamePaused }
+        ) {
             // The pause control only appears after the opening screen is left.
             pauseButton.visibility = View.VISIBLE
         }.attach()
@@ -243,16 +275,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Use the NES game's own START/pause routine. The original game draws the
-     * "PAUSE" text itself; do not freeze frames or mute audio from the frontend.
+     * Pause is owned by the Android app, not by Duck Hunt's START button.
+     * frameSpeed=0 prevents retro_run() from advancing while the core keeps
+     * rendering its last completed frame. The app draws PAUSE above that frame.
      */
     private fun toggleGamePause() {
-        retroView.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_START, GAMEPAD_PORT)
-        retroView.sendKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_START, GAMEPAD_PORT)
-        gamePaused = !gamePaused
-        pauseButton.text = if (gamePaused) "▶" else "Ⅱ"
+        setGamePaused(!gamePaused)
+    }
+
+    private fun setGamePaused(paused: Boolean) {
+        if (gamePaused == paused) return
+        gamePaused = paused
+
+        // Apply native emulator settings on the GL thread, in the same queue
+        // used for rendering and controller input.
+        retroView.queueEvent {
+            retroView.frameSpeed = if (paused) 0 else 1
+            retroView.audioEnabled = !paused
+        }
+
+        pauseButton.text = if (paused) "▶" else "Ⅱ"
         pauseButton.contentDescription =
-            if (gamePaused) "Continuar jogo" else "Pausar jogo"
+            if (paused) "Continuar jogo" else "Pausar jogo"
+        pauseOverlay.visibility = if (paused) View.VISIBLE else View.GONE
     }
 
     private fun dp(value: Int): Int =
@@ -295,6 +340,7 @@ class MainActivity : AppCompatActivity() {
  */
 private class TouchOnlyInputRouter(
     private val retroView: GLRetroView,
+    private val isGamePaused: () -> Boolean,
     private val onOpeningScreenDismissed: () -> Unit
 ) {
     private var initialStartSent = false
@@ -318,12 +364,12 @@ private class TouchOnlyInputRouter(
                             GAMEPAD_PORT
                         )
                         onOpeningScreenDismissed()
-                    } else {
+                    } else if (!isGamePaused()) {
                         sendZapperPointer(view.width, view.height, event.x, event.y)
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (initialStartSent) {
+                    if (initialStartSent && !isGamePaused()) {
                         sendZapperPointer(view.width, view.height, event.x, event.y)
                     }
                 }
