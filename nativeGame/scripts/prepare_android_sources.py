@@ -73,7 +73,7 @@ int main(int argc, char **argv)
     slot_store = args.engine_root / "external/shared-cores/recomp-persistence-core/src/slot_store.cpp"
     replace_once(
         slot_store,
-        "#include <zlib.h>\\n",
+        "#include <zlib.h>\n",
         """#include <zlib.h>
 #if defined(__ANDROID__)
 static int duckhunt_android_uncompress2(Bytef *dest, uLongf *dest_len,
