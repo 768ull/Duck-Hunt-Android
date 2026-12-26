@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var pauseButton: TextView
     private lateinit var pauseOverlay: TextView
+    private lateinit var inputRouter: TouchOnlyInputRouter
     private lateinit var menuControls: LinearLayout
     private var gamePaused = false
     private var controllersConfigured = false
@@ -290,7 +291,7 @@ class MainActivity : AppCompatActivity() {
             menuControls.layoutParams = params
         }
 
-        val inputRouter = TouchOnlyInputRouter(
+        inputRouter = TouchOnlyInputRouter(
             retroView = retroView,
             isGamePaused = { gamePaused },
             onGameStarted = {
@@ -387,6 +388,9 @@ class MainActivity : AppCompatActivity() {
                 if (event == GLRetroView.GLRetroEvents.FrameRendered) {
                     statusText.visibility = View.GONE
                     configureDuckHuntInputsOnce()
+                    if (::inputRouter.isInitialized) {
+                        inputRouter.onFrameRendered()
+                    }
                 }
             }
         }
@@ -496,11 +500,33 @@ private class TouchOnlyInputRouter(
     private var selectedMenuOption = 0
     private var pendingSelectPulses = 0
     private var selectPulseRunning = false
+    private enum class StartPulseState {
+        IDLE,
+        WAITING_FOR_PRESS_FRAMES,
+        WAITING_FOR_RELEASE_FRAME
+    }
+
     private var startRequested = false
     private var gameStartRequested = false
     private var fingerDown = false
+    private var startPulseState = StartPulseState.IDLE
+    private var renderedFramesForStart = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val startTimeoutRunnable = Runnable {
+        if (startPulseState != StartPulseState.IDLE) {
+            // Release START and leave the menu available for another attempt.
+            retroView.sendKeyEvent(
+                KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_BUTTON_START,
+                GAMEPAD_PORT
+            )
+            startPulseState = StartPulseState.IDLE
+            renderedFramesForStart = 0
+            gameStartRequested = false
+            startRequested = false
+        }
+    }
 
     fun attach() {
         retroView.setOnTouchListener { view, event ->
@@ -645,23 +671,57 @@ private class TouchOnlyInputRouter(
 
         gameStartRequested = true
         startRequested = false
+        startPulseState = StartPulseState.WAITING_FOR_PRESS_FRAMES
+        renderedFramesForStart = 0
         releaseZapperPointer()
 
+        // Send START once, then keep it held until the NES core has actually
+        // completed two emulation frames with the button down.
         retroView.sendKeyEvent(
             KeyEvent.ACTION_DOWN,
             KeyEvent.KEYCODE_BUTTON_START,
             GAMEPAD_PORT
         )
-        mainHandler.postDelayed({
-            retroView.sendKeyEvent(
-                KeyEvent.ACTION_UP,
-                KeyEvent.KEYCODE_BUTTON_START,
-                GAMEPAD_PORT
-            )
-            inputMode = InputMode.GAMEPLAY
-            fingerDown = false
-            onGameStarted()
-        }, START_HOLD_MS)
+
+        // If rendering stalls, release the key and leave the menu operable.
+        mainHandler.removeCallbacks(startTimeoutRunnable)
+        mainHandler.postDelayed(startTimeoutRunnable, START_CONFIRM_TIMEOUT_MS)
+    }
+
+    /**
+     * Called for every completed Libretro frame. START is not considered
+     * successful until the core has run with it held, then run one frame
+     * after release. This prevents the first-launch input race.
+     */
+    fun onFrameRendered() {
+        when (startPulseState) {
+            StartPulseState.IDLE -> Unit
+
+            StartPulseState.WAITING_FOR_PRESS_FRAMES -> {
+                renderedFramesForStart += 1
+                if (renderedFramesForStart >= REQUIRED_START_PRESS_FRAMES) {
+                    startPulseState = StartPulseState.WAITING_FOR_RELEASE_FRAME
+                    renderedFramesForStart = 0
+                    retroView.sendKeyEvent(
+                        KeyEvent.ACTION_UP,
+                        KeyEvent.KEYCODE_BUTTON_START,
+                        GAMEPAD_PORT
+                    )
+                }
+            }
+
+            StartPulseState.WAITING_FOR_RELEASE_FRAME -> {
+                renderedFramesForStart += 1
+                if (renderedFramesForStart >= REQUIRED_START_RELEASE_FRAMES) {
+                    mainHandler.removeCallbacks(startTimeoutRunnable)
+                    startPulseState = StartPulseState.IDLE
+                    renderedFramesForStart = 0
+                    inputMode = InputMode.GAMEPLAY
+                    fingerDown = false
+                    onGameStarted()
+                }
+            }
+        }
     }
 
     private fun sendZapperPosition(position: Pair<Float, Float>) {
@@ -736,6 +796,8 @@ private class TouchOnlyInputRouter(
         private const val MENU_OPTION_COUNT = 3
         private const val SELECT_HOLD_MS = 160L
         private const val SELECT_REPEAT_GAP_MS = 100L
-        private const val START_HOLD_MS = 100L
+        private const val REQUIRED_START_PRESS_FRAMES = 2
+        private const val REQUIRED_START_RELEASE_FRAMES = 1
+        private const val START_CONFIRM_TIMEOUT_MS = 2_500L
     }
 }
