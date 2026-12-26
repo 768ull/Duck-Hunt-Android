@@ -67,6 +67,43 @@ int main(int argc, char **argv)
 #ifdef CYC_STARTUP_DIAGNOSTICS"""
     )
 
+    # Older Android NDK sysroots expose zlib inflate/uncompress but not
+    # uncompress2 (which reports exact input consumption). Keep the upstream
+    # state-store logic and add a narrow Android-only compatibility wrapper.
+    slot_store = args.engine_root / "external/shared-cores/recomp-persistence-core/src/slot_store.cpp"
+    replace_once(
+        slot_store,
+        "#include <zlib.h>\\n",
+        """#include <zlib.h>
+#if defined(__ANDROID__)
+static int duckhunt_android_uncompress2(Bytef *dest, uLongf *dest_len,
+                                        const Bytef *source, uLong *source_len) {
+    if (!dest_len || !source_len ||
+        *dest_len > (uLongf)std::numeric_limits<uInt>::max() ||
+        *source_len > (uLong)std::numeric_limits<uInt>::max()) return Z_BUF_ERROR;
+    z_stream stream{};
+    stream.next_in = const_cast<Bytef *>(source);
+    stream.avail_in = (uInt)*source_len;
+    stream.next_out = dest;
+    stream.avail_out = (uInt)*dest_len;
+    int result = inflateInit(&stream);
+    if (result != Z_OK) return result;
+    result = inflate(&stream, Z_FINISH);
+    if (result == Z_STREAM_END) {
+        *dest_len = (uLongf)stream.total_out;
+        *source_len = (uLong)stream.total_in;
+        result = Z_OK;
+    } else if (result == Z_OK) {
+        result = Z_BUF_ERROR;
+    }
+    inflateEnd(&stream);
+    return result;
+}
+#define uncompress2 duckhunt_android_uncompress2
+#endif
+"""
+    )
+
     sdl = args.engine_root / "runner/cyc/cyc_sdl.c"
     replace_once(
         sdl,
